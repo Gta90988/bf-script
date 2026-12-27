@@ -1,7 +1,7 @@
 --[[
     ╔══════════════════════════════════════════════╗
-    ║           GOSHA HUB v16.3                    ║
-    ║   Chest Farm Fix | Berry ESP | Large Window  ║
+    ║           GOSHA HUB v17.0                    ║
+    ║  Top Farm | Auto Gift xx:00 | Berry Aura     ║
     ╚══════════════════════════════════════════════╝
 ]]
 
@@ -13,13 +13,13 @@ local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
 local Window = Rayfield:CreateWindow({
     Name = "Gosha HUB",
     Icon = 0,
-    LoadingTitle = "Gosha HUB v16.3",
+    LoadingTitle = "Gosha HUB v17.0",
     LoadingSubtitle = "by Gta90988",
     Theme = "Green",
     ToggleUIKeybind = "K",
     ConfigurationSaving = { Enabled = true, FolderName = "GoshaHub", FileName = "Config" },
     KeySystem = false,
-    Size = UDim2.new(0, 700, 0, 500)
+    Size = UDim2.new(0, 700, 0, 520)
 })
 getgenv().GOSHA_HUB = Window
 
@@ -27,28 +27,40 @@ getgenv().GOSHA_HUB = Window
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local VIM = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
 local UserInput = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
 local p = Players.LocalPlayer
+local CommF = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
+
+local firetouchinterest = firetouchinterest or function() end
 
 -- ===== КОНФИГ =====
 local Config = {
-    FlyTime = 1.5, AttackRadius = 50, FarmDelay = 0.5,
+    FlyTime = 1.5, AttackRadius = 120, FarmDelay = 0.25,
     AutoDetect = true, WalkSpeed = 16, CurrentSea = "Auto",
     Weapon = "Auto", FollowTarget = nil, AirFarmHeight = 12,
     SafeTP = true, TargetMob = "Auto", ESPDistance = 3000, TP_Speed = 100,
     BerryRange = 300, MaxHighlights = 200,
-    ChestRange = 1500,          -- Дальность поиска сундуков (больше)
-    ChestDelay = 1.5,           -- Задержка между сундуками
-    ChestRetryCount = 3         -- Попытки долететь до сундука
+    ChestRange = 1500, ChestDelay = 1.0, ChestRetryCount = 3,
+    BringMobs = true, BringRadius = 150, AutoSkills = true,
+    AutoQuest = true, IgnoreBosses = true, Blacklist = {},
+    GiftLeadTime = 20, GiftWait = 0.45, FlySpeed = 60
+}
+
+local State = {
+    AutoFarm = false, AutoFarmAir = false, AutoBoss = false, KillAura = false,
+    AutoHaki = false, AutoClick = false, AutoChest = false, AutoBerryFarm = false,
+    AutoGift = false, AutoStore = false, AutoStat = false,
+    ESP_Mobs = false, ESP_Players = false, ESP_Fruits = false, ESP_Berries = false,
+    ESP_Chests = false, ESP_Bosses = false, ESP_Gifts = false,
+    Fly = false, WaterWalk = false, NoClip = false, InfiniteJump = false, AutoDash = false
 }
 
 local function randFloat(a, b) return a + math.random() * (b - a) end
-local function safePosition(cf, dist)
-    local a = math.rad(math.random(0, 360))
-    return cf * CFrame.new(math.cos(a) * dist, 0, math.sin(a) * dist)
-end
 
 local function flyTo(hrp, target, duration)
     duration = duration or Config.FlyTime
@@ -56,16 +68,19 @@ local function flyTo(hrp, target, duration)
     local tween = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = target})
     tween:Play()
     tween.Completed:Wait()
-    task.wait(randFloat(0.05, 0.15))
+    task.wait(randFloat(0.03, 0.1))
 end
 
 local function safeTP(hrp, targetCF)
-    if not Config.SafeTP then hrp.CFrame = targetCF + Vector3.new(0, 5, 0) return end
+    if not Config.SafeTP then
+        hrp.CFrame = targetCF + Vector3.new(0, 5, 0)
+        return
+    end
     local safeTarget = targetCF + Vector3.new(0, 15, 0)
     flyTo(hrp, CFrame.new(hrp.Position.X, hrp.Position.Y + 120, hrp.Position.Z), 0.8)
-    task.wait(0.2)
+    task.wait(0.15)
     flyTo(hrp, CFrame.new(safeTarget.Position.X, safeTarget.Position.Y + 120, safeTarget.Position.Z), 1.5)
-    task.wait(0.2)
+    task.wait(0.15)
     flyTo(hrp, safeTarget, 0.6)
 end
 
@@ -86,11 +101,28 @@ local function recursiveFind(predicate, maxDepth)
     return found
 end
 
+local function getHRP()
+    local char = p.Character
+    return char and char:FindFirstChild("HumanoidRootPart") or nil
+end
+
+local function getPlayerLevel()
+    local lvl = 1
+    pcall(function() if p.Data and p.Data.Level then lvl = p.Data.Level.Value end end)
+    if lvl == 1 then
+        local ls = p:FindFirstChild("leaderstats")
+        local l = ls and ls:FindFirstChild("Level")
+        if l then lvl = l.Value end
+    end
+    return lvl
+end
+
+-- ===== МОБЫ =====
 local function isMob(m)
     if not m or m == p.Character then return false end
     if Players:GetPlayerFromCharacter(m) then return false end
     local hum = m:FindFirstChildOfClass("Humanoid")
-    return hum and hum.Health > 0 and m:FindFirstChild("HumanoidRootPart")
+    return hum ~= nil and hum.Health > 0 and m:FindFirstChild("HumanoidRootPart") ~= nil
 end
 local function getAllMobs() return recursiveFind(isMob, 3) end
 
@@ -103,31 +135,45 @@ local function isBoss(obj)
 end
 local function getAllBosses() return recursiveFind(isBoss, 3) end
 
--- ===== СУНДУКИ (РАСШИРЕННЫЙ ПОИСК) =====
+local function isBlacklisted(name)
+    for _, b in ipairs(Config.Blacklist) do
+        if name:lower():find(b:lower(), 1, true) then return true end
+    end
+    return false
+end
+
+-- ===== СУНДУКИ (детект по ClickDetector) =====
+local function getChestPart(chest)
+    if not chest or not chest.Parent then return nil end
+    local direct = chest:FindFirstChild("Handle") or chest.PrimaryPart
+    if direct then return direct end
+    if chest:IsA("BasePart") then return chest end
+    return chest:FindFirstChildWhichIsA("BasePart", true)
+end
+
 local function isChest(obj)
     if not obj or not obj.Parent then return false end
-    local n = obj.Name:lower()
-    -- Расширенный список имён
-    local isChestName = n:find("chest") or n:find("treasure") or n:find("crate") or n:find("box") or n:find("barrel")
-    if not isChestName then return false end
-    -- Может быть Model или BasePart
     if not (obj:IsA("Model") or obj:IsA("BasePart")) then return false end
-    -- Должен иметь Handle или PrimaryPart
-    return (obj:FindFirstChild("Handle") ~= nil) or (obj.PrimaryPart ~= nil)
+    local n = obj.Name:lower()
+    local nameMatch = n:find("chest") or n:find("treasure") or n:find("crate")
+    local hasClick = obj:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+    if not (nameMatch or hasClick) then return false end
+    return getChestPart(obj) ~= nil
 end
 
-local function getAllChests()
-    local found = recursiveFind(isChest, 6)  -- Увеличил глубину с 5 до 6
-    return found
-end
+local function getAllChests() return recursiveFind(isChest, 6) end
 
--- Получить позицию сундука
-local function getChestPosition(chest)
-    if not chest or not chest.Parent then return nil end
-    local handle = chest:FindFirstChild("Handle") or chest.PrimaryPart
-    if not handle then return nil end
-    return handle.Position
+-- ===== ПОДАРКИ =====
+local GIFT_KEYWORDS = {"gift", "present", "xmasgift", "christmasgift", "новогод"}
+local function isGift(obj)
+    if not obj or not obj.Parent then return false end
+    local n = obj.Name:lower()
+    for _, k in ipairs(GIFT_KEYWORDS) do
+        if n:find(k) then return (getChestPart(obj) ~= nil) end
+    end
+    return false
 end
+local function getAllGifts() return recursiveFind(isGift, 6) end
 
 -- ===== ФРУКТЫ =====
 local FRUITS = {["Rocket"]=true,["Spin"]=true,["Chop"]=true,["Spring"]=true,["Bomb"]=true,["Smoke"]=true,["Spike"]=true,["Flame"]=true,["Falcon"]=true,["Ice"]=true,["Sand"]=true,["Dark"]=true,["Diamond"]=true,["Light"]=true,["Rubber"]=true,["Barrier"]=true,["Magma"]=true,["Door"]=true,["Quake"]=true,["Buddha"]=true,["Love"]=true,["Spider"]=true,["Sound"]=true,["Phoenix"]=true,["Portal"]=true,["Rumble"]=true,["Pain"]=true,["Blizzard"]=true,["Gravity"]=true,["Mammoth"]=true,["T-Rex"]=true,["Dough"]=true,["Shadow"]=true,["Venom"]=true,["Control"]=true,["Spirit"]=true,["Dragon"]=true,["Leopard"]=true,["Kitsune"]=true}
@@ -136,11 +182,11 @@ local function isFruit(obj)
     if obj:IsA("Tool") and obj:FindFirstChild("Handle") then return true end
     if obj:IsA("Model") then
         if not obj:FindFirstChild("Handle") and not obj.PrimaryPart then return false end
-        for name, _ in pairs(FRUITS) do if obj.Name == name or obj.Name:find(name) then return true end end
+        for name in pairs(FRUITS) do if obj.Name == name or obj.Name:find(name) then return true end end
     end
     return false
 end
-local function getFruitName(obj) for name, _ in pairs(FRUITS) do if obj.Name == name or obj.Name:find(name) then return name end end return obj.Name end
+local function getFruitName(obj) for name in pairs(FRUITS) do if obj.Name == name or obj.Name:find(name) then return name end end return obj.Name end
 local function getAllFruits()
     local list = {}
     for _, obj in ipairs(workspace:GetChildren()) do if isFruit(obj) then table.insert(list, obj) end end
@@ -150,44 +196,26 @@ end
 
 -- ===== ЯГОДЫ =====
 local BERRY_NAMES = {"Green Toad Berry","White Cloud Berry","Blue Icicle Berry","Purple Jelly Berry","Pink Pig Berry","Orange Berry","Yellow Star Berry","Red Cherry Berry"}
-
 local function isBerry(obj)
     if not obj or not obj.Parent then return false end
-    if not (obj:FindFirstChild("Handle") or (obj:IsA("BasePart") and obj.Name:lower():find("berry"))) then
-        return false
-    end
+    if not (obj:FindFirstChild("Handle") or (obj:IsA("BasePart") and obj.Name:lower():find("berry"))) then return false end
     for _, bn in ipairs(BERRY_NAMES) do
         if obj.Name == bn or obj.Name:find(bn) then return true end
     end
     return false
 end
-
-local function getNearbyBerries()
-    local char = p.Character
-    if not char then return {} end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return {} end
+local function getAllBerries()
+    local hrp = getHRP()
     local list = {}
-    local count = 0
-    local all = recursiveFind(isBerry, 4)
-    for _, obj in ipairs(all) do
-        local h = obj:FindFirstChild("Handle") or obj.PrimaryPart
+    if not hrp then return list end
+    for _, obj in ipairs(recursiveFind(isBerry, 4)) do
+        local h = getChestPart(obj)
         if h and (h.Position - hrp.Position).Magnitude < Config.BerryRange then
             table.insert(list, obj)
-            count = count + 1
-            if count >= 20 then break end
+            if #list >= 30 then break end
         end
     end
     return list
-end
-
-local function getPlayerCharacter(plr)
-    if plr == p then return nil end
-    local char = plr.Character
-    if not char or not char:FindFirstChild("HumanoidRootPart") then return nil end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then return nil end
-    return char
 end
 
 -- ===== ОСТРОВА =====
@@ -213,36 +241,63 @@ local ISLANDS = {
     {name="Castle on the Sea", cf=CFrame.new(5000,30,-3000), sea=3}
 }
 
-local function getCurrentSea()
-    if Config.CurrentSea ~= "Auto" then return Config.CurrentSea end
-    local char = p.Character
-    if not char or not char:FindFirstChild("HumanoidRootPart") then return 1 end
-    local pos = char.HumanoidRootPart.Position
-    if pos.Z > 4000 or pos.X > 4000 then return 3
-    elseif pos.Z > -1000 and pos.Z < 3000 and pos.X > -1000 and pos.X < 1500 then return 2
-    else return 1 end
+local function islandByName(n)
+    for _, isl in ipairs(ISLANDS) do if isl.name == n then return isl end end
+    return nil
 end
 
-local function getPlayerInfo(plr)
-    local hp, maxHp = 0, 100
-    local lvl, fruit = "?", "None"
-    if plr.Character then
-        local h = plr.Character:FindFirstChildOfClass("Humanoid")
-        if h then hp, maxHp = math.floor(h.Health), math.floor(h.MaxHealth) end
+-- Точки для подарков: кольцо вокруг каждого острова
+local GIFT_POINTS = {}
+for _, isl in ipairs(ISLANDS) do
+    for i = 1, 3 do
+        local a = math.rad(i * 120)
+        table.insert(GIFT_POINTS, isl.cf * CFrame.new(math.cos(a) * 45, 3, math.sin(a) * 45))
     end
-    local ls = plr:FindFirstChild("leaderstats")
-    if ls then local l = ls:FindFirstChild("Level"); if l then lvl = l.Value end end
-    pcall(function() fruit = plr.Data.Fruit.Value end)
-    return hp, maxHp, lvl, fruit
 end
 
+-- ===== КВЕСТЫ =====
+local QUEST_DATA = {
+    ["Bandit"]        = {q="Bandit",        lvl=5,    isl="Jungle"},
+    ["Monkey"]        = {q="Monkey",        lvl=10,   isl="Jungle"},
+    ["Gorilla"]       = {q="Gorilla",       lvl=20,   isl="Jungle"},
+    ["Pirate"]        = {q="Pirate",        lvl=30,   isl="Pirate Village"},
+    ["Brute"]         = {q="Brute",         lvl=45,   isl="Pirate Village"},
+    ["Desert Bandit"] = {q="Desert Bandit", lvl=60,   isl="Desert"},
+    ["Snow Bandit"]   = {q="Snow Bandit",   lvl=90,   isl="Frozen Village"},
+    ["Snowman"]       = {q="Snowman",       lvl=105,  isl="Frozen Village"},
+    ["Sky Bandit"]    = {q="Sky Bandit",    lvl=150,  isl="Skylands"},
+    ["Dark Master"]   = {q="Dark Master",   lvl=175,  isl="Skylands"},
+    ["Living Zombie"] = {q="Living Zombie", lvl=245,  isl="Graveyard Island"},
+    ["Demonic Soul"]  = {q="Demonic Soul",  lvl=210,  isl="Graveyard Island"},
+    ["Posessed Mummy"]= {q="Posessed Mummy",lvl=275,  isl="Graveyard Island"},
+    ["Snow Trooper"]  = {q="Snow Trooper",  lvl=300,  isl="Snow Mountain"},
+    ["Winter Warrior"]= {q="Winter Warrior",lvl=325,  isl="Snow Mountain"},
+    ["Fishman"]       = {q="Fishman",       lvl=375,  isl="Underwater City"},
+    ["Mercenary"]     = {q="Mercenary",     lvl=575,  isl="Cafe"},
+    ["Swan Pirate"]   = {q="Swan Pirate",   lvl=625,  isl="Kingdom of Rose"},
+    ["Raider"]        = {q="Raider",        lvl=675,  isl="Green Zone"},
+    ["Magma Ninja"]   = {q="Magma Ninja",   lvl=725,  isl="Hot and Cold"},
+    ["Lava Pirate"]   = {q="Lava Pirate",   lvl=775,  isl="Hot and Cold"},
+    ["Arctic Warrior"]= {q="Arctic Warrior",lvl=1050, isl="Ice Castle"},
+    ["Snow Lurker"]   = {q="Snow Lurker",   lvl=1125, isl="Snow Mountain"},
+    ["Corsair"]       = {q="Corsair",       lvl=1225, isl="Forgotten Island"},
+    ["Nurse"]         = {q="Nurse",         lvl=1325, isl="Cursed Ship"},
+    ["Pirate"]        = {q="Pirate",        lvl=30,   isl="Pirate Village"},
+    ["Marine"]        = {q="Marine",        lvl=15,   isl="Marine Fortress"},
+    ["Reborn Skeleton"]={q="Reborn Skeleton",lvl=1650,isl="Haunted Castle"},
+    ["Living Zombie"] = {q="Living Zombie", lvl=1700, isl="Haunted Castle"},
+    ["Demonic Soul"]  = {q="Demonic Soul",  lvl=1750, isl="Haunted Castle"}
+}
+
+-- ===== ОРУЖИЕ / АТАКА =====
 local function getWeapon()
     local char = p.Character
     if not char then return nil end
     local melee, sword, gun, fruit
     for _, w in ipairs(char:GetChildren()) do
         if w:IsA("Tool") then
-            local wt = w.ToolTip:lower()
+            local ok, wt = pcall(function() return w.ToolTip:lower() end)
+            wt = ok and wt or ""
             if wt:find("melee") or wt:find("combat") then melee = w end
             if wt:find("sword") or wt:find("blade") then sword = w end
             if wt:find("gun") or wt:find("pistol") then gun = w end
@@ -257,24 +312,66 @@ local function getWeapon()
     return char:FindFirstChildOfClass("Tool")
 end
 
-local State = {
-    AutoFarm = false, AutoFarmAir = false, AutoBoss = false,
-    AutoHaki = false, AutoClick = false, AutoChest = false,
-    AutoBerryFarm = false,
-    ESP_Mobs = false, ESP_Players = false, ESP_Fruits = false,
-    ESP_Berries = false, ESP_Chests = false, ESP_Bosses = false,
-    Fly = false, AutoStore = false,
-    WaterWalk = false, NoClip = false, InfiniteJump = false, AutoDash = false
-}
+local function equipBest()
+    local w = getWeapon()
+    local char = p.Character
+    if w and char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum and w.Parent == char then pcall(function() hum:EquipTool(w) end) end
+    end
+end
+
+local function attack()
+    local weapon = getWeapon()
+    if weapon then pcall(function() weapon:Activate() end) end
+    if Config.AutoSkills then
+        for _, key in ipairs({"Z", "X", "C", "V"}) do
+            pcall(function()
+                VIM:SendKeyEvent(true, Enum.KeyCode[key], false, game)
+                VIM:SendKeyEvent(false, Enum.KeyCode[key], false, game)
+            end)
+        end
+    end
+    VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+    task.wait(0.02)
+    VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+end
+
+local function getFarmTarget()
+    local hrp = getHRP()
+    if not hrp then return nil end
+    local lvl = getPlayerLevel()
+    local best, bestScore = nil, math.huge
+    for _, m in ipairs(getAllMobs()) do
+        if not (Config.IgnoreBosses and isBoss(m)) and not isBlacklisted(m.Name) then
+            local match = Config.TargetMob == "Auto" or m.Name:lower():find(Config.TargetMob:lower(), 1, true)
+            if match then
+                local root = m:FindFirstChild("HumanoidRootPart")
+                if root then
+                    local d = (root.Position - hrp.Position).Magnitude
+                    if d <= Config.AttackRadius then
+                        local score = d
+                        if Config.TargetMob == "Auto" then
+                            local q = QUEST_DATA[m.Name]
+                            if q and q.lvl > lvl + 25 then score = score + 600 end
+                        end
+                        if score < bestScore then best, bestScore = m, score end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
 
 -- ===== ESP =====
 getgenv().GOSHA_ESP = {}
 local espCache = getgenv().GOSHA_ESP
 
 local function getActiveESPCount()
-    local count = 0
-    for _ in pairs(espCache) do count = count + 1 end
-    return count
+    local c = 0
+    for _ in pairs(espCache) do c = c + 1 end
+    return c
 end
 
 local function removeESP(obj)
@@ -286,28 +383,24 @@ local function removeESP(obj)
 end
 
 getgenv().GOSHA_CLEANUP = function()
-    local count = 0
-    for obj, _ in pairs(espCache) do removeESP(obj); count = count + 1 end
-    return count
+    local c = 0
+    for obj in pairs(espCache) do removeESP(obj); c = c + 1 end
+    return c
 end
 
 local function applyESP(obj, color, text)
     if not obj or not obj.Parent then return end
     if not espCache[obj] and getActiveESPCount() >= Config.MaxHighlights then return end
-    local myChar = p.Character
-    local hrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local hrp = getHRP()
     if not hrp then return end
-    local root = obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChild("Handle") or obj.PrimaryPart
-    if not root and obj:IsA("Model") then root = obj:FindFirstChildWhichIsA("BasePart") end
+    local root = obj:FindFirstChild("HumanoidRootPart") or getChestPart(obj)
     if not root then return end
     local dist = (root.Position - hrp.Position).Magnitude
     if dist > Config.ESPDistance then
         if espCache[obj] then removeESP(obj) end
         return
     end
-    if espCache[obj] and (not espCache[obj].hl or not espCache[obj].hl.Parent) then
-        removeESP(obj)
-    end
+    if espCache[obj] and (not espCache[obj].hl or not espCache[obj].hl.Parent) then removeESP(obj) end
     if not espCache[obj] then
         pcall(function()
             local hl = Instance.new("Highlight")
@@ -326,7 +419,6 @@ local function applyESP(obj, color, text)
             lbl.BackgroundTransparency = 1
             lbl.TextColor3 = color
             lbl.TextStrokeTransparency = 0
-            lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
             lbl.Font = Enum.Font.GothamBold
             lbl.TextSize = 13
             espCache[obj] = {hl = hl, bb = bb, lbl = lbl, baseName = text or obj.Name}
@@ -338,117 +430,165 @@ local function applyESP(obj, color, text)
     end
 end
 
+-- ===== HUD =====
+local hud = Instance.new("ScreenGui")
+hud.Name = "GoshaHUD"
+hud.ResetOnSpawn = false
+hud.IgnoreGuiInset = true
+hud.Parent = p:WaitForChild("PlayerGui")
+
+local hudFrame = Instance.new("Frame")
+hudFrame.Size = UDim2.new(0, 250, 0, 96)
+hudFrame.Position = UDim2.new(0, 12, 0, 12)
+hudFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+hudFrame.BackgroundTransparency = 0.25
+hudFrame.BorderSizePixel = 0
+hudFrame.Parent = hud
+Instance.new("UICorner", hudFrame).CornerRadius = UDim.new(0, 8)
+
+local hudLabel = Instance.new("TextLabel")
+hudLabel.Size = UDim2.new(1, -12, 1, -12)
+hudLabel.Position = UDim2.new(0, 6, 0, 6)
+hudLabel.BackgroundTransparency = 1
+hudLabel.Font = Enum.Font.Code
+hudLabel.TextSize = 13
+hudLabel.TextColor3 = Color3.fromRGB(120, 255, 120)
+hudLabel.TextXAlignment = Enum.TextXAlignment.Left
+hudLabel.TextYAlignment = Enum.TextYAlignment.Top
+hudLabel.Text = "Gosha HUB v17.0"
+hudLabel.Parent = hudFrame
+
 -- ===== UI =====
 local FarmTab = Window:CreateTab("Farm", "sword")
-FarmTab:CreateSection("Автофарм мобов")
+FarmTab:CreateSection("Автофарм")
 FarmTab:CreateToggle({ Name = "Auto Farm (Ground)", CurrentValue = false, Flag = "AutoFarm", Callback = function(v) State.AutoFarm = v end })
 FarmTab:CreateToggle({ Name = "Auto Farm (Air)", CurrentValue = false, Flag = "AutoFarmAir", Callback = function(v) State.AutoFarmAir = v end })
+FarmTab:CreateToggle({ Name = "Kill Aura (без движения)", CurrentValue = false, Flag = "KillAura", Callback = function(v) State.KillAura = v end })
+FarmTab:CreateToggle({ Name = "Auto Boss", CurrentValue = false, Flag = "AutoBoss", Callback = function(v) State.AutoBoss = v end })
+FarmTab:CreateToggle({ Name = "Mob Magnet (стягивать мобов)", CurrentValue = true, Flag = "BringMobs", Callback = function(v) Config.BringMobs = v end })
+FarmTab:CreateToggle({ Name = "Авто-квест под уровень", CurrentValue = true, Flag = "AutoQuest", Callback = function(v) Config.AutoQuest = v end })
+FarmTab:CreateToggle({ Name = "Игнорировать боссов в обычном фарме", CurrentValue = true, Flag = "IgnoreBosses", Callback = function(v) Config.IgnoreBosses = v end })
+FarmTab:CreateToggle({ Name = "Авто-скиллы (Z/X/C/V)", CurrentValue = true, Flag = "AutoSkills", Callback = function(v) Config.AutoSkills = v end })
 FarmTab:CreateToggle({ Name = "Auto Haki", CurrentValue = false, Flag = "AutoHaki", Callback = function(v) State.AutoHaki = v end })
 FarmTab:CreateToggle({ Name = "Auto Click", CurrentValue = false, Flag = "AutoClick", Callback = function(v) State.AutoClick = v end })
-FarmTab:CreateToggle({ Name = "Auto Boss", CurrentValue = false, Flag = "AutoBoss", Callback = function(v) State.AutoBoss = v end })
 
-FarmTab:CreateSection("Автосбор")
-FarmTab:CreateToggle({ Name = "Auto Chest (УЛУЧШЕННЫЙ)", CurrentValue = false, Flag = "AutoChest", Callback = function(v) State.AutoChest = v end })
-FarmTab:CreateToggle({ Name = "Auto Berry Farm", CurrentValue = false, Flag = "AutoBerryFarm", Callback = function(v) State.AutoBerryFarm = v end })
-FarmTab:CreateToggle({ Name = "Auto Store Fruit", CurrentValue = false, Flag = "AutoStore", Callback = function(v) State.AutoStore = v end })
+FarmTab:CreateSection("Настройки фарма")
+FarmTab:CreateDropdown({ Name = "Кого фармить", Options = {"Auto","Bandit","Monkey","Pirate","Brute","Snow Bandit","Zombie","Swan Pirate","Ice Pirate","Fishman","Soldier","Mercenary","Raider","Magma Ninja","Lava Pirate","Arctic Warrior"}, CurrentOption = {"Auto"}, Flag = "TargetMob", Callback = function(v) Config.TargetMob = v[1] end })
+FarmTab:CreateDropdown({ Name = "Оружие", Options = {"Auto","Melee","Sword","Gun","Fruit"}, CurrentOption = {"Auto"}, Flag = "Weapon", Callback = function(v) Config.Weapon = v[1]; equipBest() end })
+FarmTab:CreateInput({ Name = "Блэклист мобов (через запятую)", CurrentValue = "", Flag = "Blacklist", Callback = function(v)
+    Config.Blacklist = {}
+    for name in string.gmatch(v, "[^,]+") do
+        local trimmed = name:gsub("^%s*(.-)%s*$", "%1")
+        if trimmed ~= "" then table.insert(Config.Blacklist, trimmed) end
+    end
+end })
+FarmTab:CreateSlider({ Name = "Радиус атаки", Range = {5, 300}, Increment = 5, Suffix = " studs", CurrentValue = 120, Flag = "AttackRadius", Callback = function(v) Config.AttackRadius = v end })
+FarmTab:CreateSlider({ Name = "Задержка атаки", Range = {1, 20}, Increment = 1, Suffix = " x0.05с", CurrentValue = 5, Flag = "FarmDelay", Callback = function(v) Config.FarmDelay = v * 0.05 end })
+FarmTab:CreateSlider({ Name = "Высота Air Farm", Range = {5, 30}, Increment = 1, Suffix = " studs", CurrentValue = 12, Flag = "AirHeight", Callback = function(v) Config.AirFarmHeight = v end })
+FarmTab:CreateSlider({ Name = "Радиус Mob Magnet", Range = {50, 400}, Increment = 10, Suffix = " studs", CurrentValue = 150, Flag = "BringRadius", Callback = function(v) Config.BringRadius = v end })
 
-FarmTab:CreateSection("Настройки")
-FarmTab:CreateDropdown({ Name = "Кого фармить", Options = {"Auto","Bandit","Monkey","Pirate","Brute","Snow Bandit","Zombie","Swan Pirate","Ice Pirate","Fishman","Soldier","Mercenary","Raider","Magma Ninja","Lava Pirate"}, CurrentOption = {"Auto"}, Flag = "TargetMob", Callback = function(v) Config.TargetMob = v[1] end })
-FarmTab:CreateDropdown({ Name = "Оружие", Options = {"Auto","Melee","Sword","Gun","Fruit"}, CurrentOption = {"Auto"}, Flag = "Weapon", Callback = function(v) Config.Weapon = v[1] end })
-FarmTab:CreateSlider({ Name = "Зона атаки", Range = {5,200}, Increment = 5, Suffix = " studs", CurrentValue = 50, Flag = "AttackRadius", Callback = function(v) Config.AttackRadius = v end })
-FarmTab:CreateSlider({ Name = "Задержка атаки", Range = {1,20}, Increment = 1, Suffix = " x0.1с", CurrentValue = 5, Flag = "FarmDelay", Callback = function(v) Config.FarmDelay = v * 0.1 end })
-FarmTab:CreateSlider({ Name = "Высота Air Farm", Range = {5,30}, Increment = 1, Suffix = " studs", CurrentValue = 12, Flag = "AirHeight", Callback = function(v) Config.AirFarmHeight = v end })
-FarmTab:CreateSlider({ Name = "Дальность поиска сундуков", Range = {300, 3000}, Increment = 100, Suffix = " studs", CurrentValue = 1500, Flag = "ChestRange", Callback = function(v) Config.ChestRange = v end })
-FarmTab:CreateSlider({ Name = "Задержка сундуков", Range = {1, 10}, Increment = 1, Suffix = " x0.5с", CurrentValue = 3, Flag = "ChestDelay", Callback = function(v) Config.ChestDelay = v * 0.5 end })
+local CollectTab = Window:CreateTab("Сбор", "package")
+CollectTab:CreateSection("Подарки")
+CollectTab:CreateToggle({ Name = "Auto Gift (ждать xx:00)", CurrentValue = false, Flag = "AutoGift", Callback = function(v) State.AutoGift = v end })
+CollectTab:CreateSlider({ Name = "Задержка на точке", Range = {1, 20}, Increment = 1, Suffix = " x0.05с", CurrentValue = 9, Flag = "GiftWait", Callback = function(v) Config.GiftWait = v * 0.05 end })
+CollectTab:CreateButton({ Name = "Собрать подарки СЕЙЧАС", Callback = function()
+    State.AutoGift = true
+    Rayfield:Notify({Title="Подарки", Content="Запущен проход по точкам", Duration=3})
+end })
+CollectTab:CreateButton({ Name = "Сколько до следующего часа?", Callback = function()
+    local t = os.date("*t")
+    local left = (60 - t.min) * 60 - t.sec
+    Rayfield:Notify({Title="Таймер", Content=math.floor(left / 60) .. " мин " .. (left % 60) .. " сек", Duration=5})
+end })
+
+CollectTab:CreateSection("Сундуки")
+CollectTab:CreateToggle({ Name = "Auto Chest", CurrentValue = false, Flag = "AutoChest", Callback = function(v) State.AutoChest = v end })
+CollectTab:CreateSlider({ Name = "Дальность сундуков", Range = {300, 3000}, Increment = 100, Suffix = " studs", CurrentValue = 1500, Flag = "ChestRange", Callback = function(v) Config.ChestRange = v end })
+CollectTab:CreateSlider({ Name = "Задержка сундуков", Range = {1, 10}, Increment = 1, Suffix = " x0.5с", CurrentValue = 2, Flag = "ChestDelay", Callback = function(v) Config.ChestDelay = v * 0.5 end })
+
+CollectTab:CreateSection("Ягоды для ауры")
+CollectTab:CreateToggle({ Name = "Auto Berry (только если есть)", CurrentValue = false, Flag = "AutoBerryFarm", Callback = function(v) State.AutoBerryFarm = v end })
+CollectTab:CreateSlider({ Name = "Радиус ягод", Range = {100, 1000}, Increment = 50, Suffix = " studs", CurrentValue = 300, Flag = "BerryRange", Callback = function(v) Config.BerryRange = v end })
+
+CollectTab:CreateSection("Инвентарь")
+CollectTab:CreateToggle({ Name = "Auto Store Fruit (дешёвые)", CurrentValue = false, Flag = "AutoStore", Callback = function(v) State.AutoStore = v end })
 
 local VisualTab = Window:CreateTab("Visual", "eye")
 VisualTab:CreateSection("ESP")
 VisualTab:CreateSlider({ Name = "Дальность ESP", Range = {500, 5000}, Increment = 100, Suffix = " studs", CurrentValue = 3000, Flag = "ESPDistance", Callback = function(v) Config.ESPDistance = v end })
-VisualTab:CreateSlider({ Name = "Радиус ягод", Range = {100, 1000}, Increment = 50, Suffix = " studs", CurrentValue = 300, Flag = "BerryRange", Callback = function(v) Config.BerryRange = v end })
 VisualTab:CreateToggle({ Name = "ESP Мобы", CurrentValue = false, Flag = "ESP_Mobs", Callback = function(v) State.ESP_Mobs = v; if not v then for o in pairs(espCache) do if isMob(o) then removeESP(o) end end end end })
 VisualTab:CreateToggle({ Name = "ESP Игроки", CurrentValue = false, Flag = "ESP_Players", Callback = function(v) State.ESP_Players = v; if not v then for o in pairs(espCache) do if Players:GetPlayerFromCharacter(o) then removeESP(o) end end end end })
 VisualTab:CreateToggle({ Name = "ESP Фрукты", CurrentValue = false, Flag = "ESP_Fruits", Callback = function(v) State.ESP_Fruits = v; if not v then for o in pairs(espCache) do if isFruit(o) then removeESP(o) end end end end })
 VisualTab:CreateToggle({ Name = "ESP Ягоды", CurrentValue = false, Flag = "ESP_Berries", Callback = function(v) State.ESP_Berries = v; if not v then for o in pairs(espCache) do if isBerry(o) then removeESP(o) end end end end })
 VisualTab:CreateToggle({ Name = "ESP Сундуки", CurrentValue = false, Flag = "ESP_Chests", Callback = function(v) State.ESP_Chests = v; if not v then for o in pairs(espCache) do if isChest(o) then removeESP(o) end end end end })
+VisualTab:CreateToggle({ Name = "ESP Подарки", CurrentValue = false, Flag = "ESP_Gifts", Callback = function(v) State.ESP_Gifts = v; if not v then for o in pairs(espCache) do if isGift(o) then removeESP(o) end end end end })
 VisualTab:CreateToggle({ Name = "ESP Боссы", CurrentValue = false, Flag = "ESP_Bosses", Callback = function(v) State.ESP_Bosses = v; if not v then for o in pairs(espCache) do if isBoss(o) then removeESP(o) end end end end })
 VisualTab:CreateButton({ Name = "ВЫКЛЮЧИТЬ ВСЁ ESP", Callback = function()
-    local count = getgenv().GOSHA_CLEANUP()
-    State.ESP_Mobs=false; State.ESP_Players=false; State.ESP_Fruits=false; State.ESP_Berries=false; State.ESP_Chests=false; State.ESP_Bosses=false
-    Rayfield:Notify({Title="ESP", Content="Очищено: " .. count, Duration=3})
+    local c = getgenv().GOSHA_CLEANUP()
+    State.ESP_Mobs, State.ESP_Players, State.ESP_Fruits = false, false, false
+    State.ESP_Berries, State.ESP_Chests, State.ESP_Gifts, State.ESP_Bosses = false, false, false, false
+    Rayfield:Notify({Title="ESP", Content="Очищено: " .. c, Duration=3})
 end })
 
 local TeleportTab = Window:CreateTab("Teleport", "map")
 TeleportTab:CreateSection("К объектам")
 TeleportTab:CreateButton({ Name = "TP к ближайшему фрукту", Callback = function()
     local fruits = getAllFruits()
-    if #fruits == 0 then Rayfield:Notify({Title="Фрукты", Content="Не найдено", Duration=3}) return end
-    local char = p.Character
-    if not char or not char:FindFirstChild("HumanoidRootPart") then return end
-    local hrp = char.HumanoidRootPart
+    local hrp = getHRP()
+    if #fruits == 0 or not hrp then Rayfield:Notify({Title="Фрукты", Content="Не найдено", Duration=3}) return end
     local best, dist = nil, math.huge
     for _, f in ipairs(fruits) do
-        local h = f:FindFirstChild("Handle") or f.PrimaryPart
-        if h then
-            local d = (h.Position - hrp.Position).Magnitude
-            if d < dist then best, dist = f, d end
-        end
+        local h = getChestPart(f)
+        if h then local d = (h.Position - hrp.Position).Magnitude; if d < dist then best, dist = f, d end end
     end
     if best then
-        local h = best:FindFirstChild("Handle") or best.PrimaryPart
+        local h = getChestPart(best)
         safeTP(hrp, h.CFrame * CFrame.new(0, 0, 3))
-        Rayfield:Notify({Title="ТП к фрукту", Content=getFruitName(best) .. " [" .. math.floor(dist) .. "m]", Duration=3})
+        Rayfield:Notify({Title="ТП к фрукту", Content=getFruitName(best), Duration=3})
     end
 end })
 TeleportTab:CreateButton({ Name = "TP к ближайшей ягоде", Callback = function()
-    local berries = getNearbyBerries()
-    if #berries == 0 then Rayfield:Notify({Title="Ягоды", Content="Не найдено рядом", Duration=3}) return end
-    local char = p.Character
-    if not char or not char:FindFirstChild("HumanoidRootPart") then return end
-    local hrp = char.HumanoidRootPart
+    local berries = getAllBerries()
+    local hrp = getHRP()
+    if #berries == 0 or not hrp then Rayfield:Notify({Title="Ягоды", Content="Не найдено рядом", Duration=3}) return end
     local best, dist = nil, math.huge
     for _, b in ipairs(berries) do
-        local h = b:FindFirstChild("Handle") or b.PrimaryPart
-        if h then
-            local d = (h.Position - hrp.Position).Magnitude
-            if d < dist then best, dist = b, d end
-        end
+        local h = getChestPart(b)
+        if h then local d = (h.Position - hrp.Position).Magnitude; if d < dist then best, dist = b, d end end
     end
     if best then
-        local h = best:FindFirstChild("Handle") or best.PrimaryPart
+        local h = getChestPart(best)
         safeTP(hrp, h.CFrame * CFrame.new(0, 0, 3))
-        Rayfield:Notify({Title="ТП к ягоде", Content=best.Name .. " [" .. math.floor(dist) .. "m]", Duration=3})
+        Rayfield:Notify({Title="ТП к ягоде", Content=best.Name, Duration=3})
     end
 end })
 TeleportTab:CreateButton({ Name = "TP к ближайшему сундуку", Callback = function()
     local chests = getAllChests()
-    if #chests == 0 then Rayfield:Notify({Title="Сундуки", Content="Не найдено", Duration=3}) return end
-    local char = p.Character
-    if not char or not char:FindFirstChild("HumanoidRootPart") then return end
-    local hrp = char.HumanoidRootPart
+    local hrp = getHRP()
+    if #chests == 0 or not hrp then Rayfield:Notify({Title="Сундуки", Content="Не найдено", Duration=3}) return end
     local best, dist = nil, math.huge
     for _, c in ipairs(chests) do
-        local h = c:FindFirstChild("Handle") or c.PrimaryPart
-        if h then
-            local d = (h.Position - hrp.Position).Magnitude
-            if d < dist then best, dist = c, d end
-        end
+        local h = getChestPart(c)
+        if h then local d = (h.Position - hrp.Position).Magnitude; if d < dist then best, dist = c, d end end
     end
     if best then
-        local h = best:FindFirstChild("Handle") or best.PrimaryPart
+        local h = getChestPart(best)
         safeTP(hrp, h.CFrame * CFrame.new(0, 0, 3))
-        Rayfield:Notify({Title="ТП к сундуку", Content=best.Name .. " [" .. math.floor(dist) .. "m]", Duration=3})
+        Rayfield:Notify({Title="ТП к сундуку", Content=math.floor(dist) .. "m", Duration=3})
     end
 end })
+
 TeleportTab:CreateSection("Острова")
-TeleportTab:CreateToggle({ Name = "Safe TP (Плавный полет)", CurrentValue = true, Flag = "SafeTP", Callback = function(v) Config.SafeTP = v end })
+TeleportTab:CreateToggle({ Name = "Safe TP (плавный полёт)", CurrentValue = true, Flag = "SafeTP", Callback = function(v) Config.SafeTP = v end })
 TeleportTab:CreateButton({ Name = "Авто-определение моря", Callback = function() Config.CurrentSea = "Auto" end })
 TeleportTab:CreateButton({ Name = "1 море", Callback = function() Config.CurrentSea = 1 end })
 TeleportTab:CreateButton({ Name = "2 море", Callback = function() Config.CurrentSea = 2 end })
 TeleportTab:CreateButton({ Name = "3 море", Callback = function() Config.CurrentSea = 3 end })
 for _, isl in ipairs(ISLANDS) do
     TeleportTab:CreateButton({ Name = "[" .. isl.sea .. "] " .. isl.name, Callback = function()
-        if p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
-            safeTP(p.Character.HumanoidRootPart, isl.cf * CFrame.new(0, 0, 5))
+        local hrp = getHRP()
+        if hrp then
+            safeTP(hrp, isl.cf * CFrame.new(0, 0, 5))
             Rayfield:Notify({Title="ТП", Content=isl.name, Duration=2})
         end
     end })
@@ -466,38 +606,43 @@ PlayersTab:CreateDropdown({
     Callback = function(v)
         if v[1] == "None" then
             Config.FollowTarget = nil
-            if p.Character then local hum = p.Character:FindFirstChildOfClass("Humanoid"); if hum then workspace.CurrentCamera.CameraSubject = hum end end
+            local char = p.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum then workspace.CurrentCamera.CameraSubject = hum end
         else
             for _, plr in ipairs(Players:GetPlayers()) do if plr.Name == v[1] then Config.FollowTarget = plr end end
         end
     end
 })
 PlayersTab:CreateButton({ Name = "ТП к игроку", Callback = function()
-    if not Config.FollowTarget then return end
     local tp = Config.FollowTarget
-    local char = p.Character
-    local myHrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not (tp.Character and tp.Character:FindFirstChild("HumanoidRootPart")) or not myHrp then return end
-    local tPos = tp.Character.HumanoidRootPart.Position
+    local hrp = getHRP()
+    if not tp or not hrp then return end
+    local tChar = tp.Character
+    local tHrp = tChar and tChar:FindFirstChild("HumanoidRootPart")
+    if not tHrp then return end
     local closest, minD = nil, math.huge
     for _, isl in ipairs(ISLANDS) do
-        local d = (tPos - isl.cf.Position).Magnitude
-        if d < minD then minD = d; closest = isl end
+        local d = (tHrp.Position - isl.cf.Position).Magnitude
+        if d < minD then minD, closest = d, isl end
     end
-    if closest then safeTP(myHrp, closest.cf) end
+    if closest then safeTP(hrp, closest.cf) end
     task.wait(0.5)
-    local curHrp = tp.Character and tp.Character:FindFirstChild("HumanoidRootPart")
-    if curHrp then safeTP(myHrp, safePosition(curHrp.CFrame, 5)) end
+    tHrp = tp.Character and tp.Character:FindFirstChild("HumanoidRootPart")
+    if tHrp then safeTP(hrp, tHrp.CFrame * CFrame.new(0, 0, 5)) end
 end })
 PlayersTab:CreateButton({ Name = "Прекратить слежку", Callback = function()
     Config.FollowTarget = nil
-    if p.Character then local hum = p.Character:FindFirstChildOfClass("Humanoid"); if hum then workspace.CurrentCamera.CameraSubject = hum end end
+    local char = p.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then workspace.CurrentCamera.CameraSubject = hum end
 end })
 
 local MoveTab = Window:CreateTab("Move", "wind")
 MoveTab:CreateSection("Движение")
 MoveTab:CreateToggle({ Name = "Fly (F)", CurrentValue = false, Flag = "Fly", Callback = function(v) State.Fly = v end })
-MoveTab:CreateSlider({ Name = "WalkSpeed", Range = {16,200}, Increment = 1, Suffix = " studs/s", CurrentValue = 16, Flag = "WalkSpeed", Callback = function(v)
+MoveTab:CreateSlider({ Name = "Скорость полёта", Range = {20, 300}, Increment = 5, Suffix = " studs/s", CurrentValue = 60, Flag = "FlySpeed", Callback = function(v) Config.FlySpeed = v end })
+MoveTab:CreateSlider({ Name = "WalkSpeed", Range = {16, 300}, Increment = 1, Suffix = " studs/s", CurrentValue = 16, Flag = "WalkSpeed", Callback = function(v)
     Config.WalkSpeed = v
     local h = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
     if h then h.WalkSpeed = v end
@@ -510,49 +655,65 @@ MoveTab:CreateToggle({ Name = "Auto Dash", CurrentValue = false, Flag = "AutoDas
 
 local MiscTab = Window:CreateTab("Misc", "settings")
 MiscTab:CreateSection("Разное")
-MiscTab:CreateToggle({ Name = "Anti-AFK", CurrentValue = false, Flag = "AntiAFK", Callback = function(v) getgenv().AntiAFK = v end })
+MiscTab:CreateToggle({ Name = "Anti-AFK", CurrentValue = true, Flag = "AntiAFK", Callback = function(v) getgenv().AntiAFK = v end })
+MiscTab:CreateToggle({ Name = "Auto Stat (в Melee/Defense)", CurrentValue = false, Flag = "AutoStat", Callback = function(v) State.AutoStat = v end })
 MiscTab:CreateButton({ Name = "Респавн", Callback = function() if p.Character then p.Character:BreakJoints() end end })
+MiscTab:CreateButton({ Name = "Server Hop", Callback = function()
+    Rayfield:Notify({Title="Server Hop", Content="Ищу сервер...", Duration=3})
+    task.spawn(function()
+        local ok, res = pcall(function()
+            return HttpService:JSONDecode(game:HttpGet(("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(game.PlaceId)))
+        end)
+        if ok and res and res.data then
+            for _, s in ipairs(res.data) do
+                if s.playing < s.maxPlayers and s.id ~= game.JobId then
+                    pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, s.id, p) end)
+                    return
+                end
+            end
+        end
+        Rayfield:Notify({Title="Server Hop", Content="Свободных серверов нет", Duration=4})
+    end)
+end })
 MiscTab:CreateButton({ Name = "FPS / Ping", Callback = function()
     local fps = math.floor(1 / RunService.RenderStepped:Wait())
     local ping = math.floor(game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue())
     Rayfield:Notify({Title="Info", Content="FPS: " .. fps .. " | Ping: " .. ping .. "ms", Duration=5})
-end})
-MiscTab:CreateButton({ Name = "DEBUG: Показать сундуки рядом", Callback = function()
+end })
+MiscTab:CreateButton({ Name = "DEBUG: сундуки рядом", Callback = function()
     local chests = getAllChests()
-    local char = p.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hrp = getHRP()
     local near = 0
     if hrp then
         for _, c in ipairs(chests) do
-            local pos = getChestPosition(c)
-            if pos and (pos - hrp.Position).Magnitude < Config.ChestRange then
-                near = near + 1
-            end
+            local pos = getChestPart(c)
+            if pos and (pos.Position - hrp.Position).Magnitude < Config.ChestRange then near = near + 1 end
         end
     end
-    Rayfield:Notify({Title="DEBUG", Content="Всего: " .. #chests .. " | Рядом: " .. near, Duration=5})
-end, Color3.fromRGB(180, 150, 50)})
+    Rayfield:Notify({Title="DEBUG", Content="Всего: " .. #chests .. " | Рядом: " .. near .. " | Ягод: " .. #getAllBerries(), Duration=6})
+end })
 
 local HelpTab = Window:CreateTab("Help", "circle-help")
 HelpTab:CreateSection("Поддержка")
 HelpTab:CreateButton({
-    Name = "🔴 Discord сервер скрипта",
+    Name = "Discord сервер скрипта",
     Callback = function()
         setclipboard("https://discord.gg/trxhSYeJa")
         Rayfield:Notify({Title = "Gosha HUB | Discord", Content = "Ссылка скопирована!", Duration = 5})
     end
 })
 
--- ============= ЛОГИКА =============
+-- ===== ЛОГИКА =====
 
+-- Fly
 local flyVel, flyGyro
 UserInput.InputBegan:Connect(function(input, gpe)
     if gpe then return end
     if input.KeyCode == Enum.KeyCode.F and State.Fly then
-        local char = p.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hrp = getHRP()
         if not hrp then return end
-        if flyVel then flyVel:Destroy(); flyGyro:Destroy(); flyVel, flyGyro = nil, nil
+        if flyVel then
+            flyVel:Destroy(); flyGyro:Destroy(); flyVel, flyGyro = nil, nil
         else
             flyVel = Instance.new("BodyVelocity"); flyVel.MaxForce = Vector3.new(9e9, 9e9, 9e9); flyVel.Parent = hrp
             flyGyro = Instance.new("BodyGyro"); flyGyro.MaxTorque = Vector3.new(9e9, 9e9, 9e9); flyGyro.P = 1000; flyGyro.Parent = hrp
@@ -561,8 +722,8 @@ UserInput.InputBegan:Connect(function(input, gpe)
 end)
 
 RunService.RenderStepped:Connect(function()
-    if State.Fly and flyVel and flyGyro and p.Character then
-        local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+    if State.Fly and flyVel and flyGyro then
+        local hrp = getHRP()
         if hrp then
             local cam = workspace.CurrentCamera
             local move = Vector3.zero
@@ -572,63 +733,76 @@ RunService.RenderStepped:Connect(function()
             if UserInput:IsKeyDown(Enum.KeyCode.D) then move += cam.CFrame.RightVector end
             if UserInput:IsKeyDown(Enum.KeyCode.Space) then move += Vector3.new(0, 1, 0) end
             if UserInput:IsKeyDown(Enum.KeyCode.LeftControl) then move -= Vector3.new(0, 1, 0) end
-            flyVel.Velocity = move * 60
+            flyVel.Velocity = move * Config.FlySpeed
             flyGyro.CFrame = cam.CFrame
         end
     end
 end)
 
+-- Water Walk
 local waterWalkBP
 RunService.Heartbeat:Connect(function()
-    if State.WaterWalk and p.Character then
-        local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+    if State.WaterWalk then
+        local hrp = getHRP()
         if hrp and hrp.Position.Y < 5 then
             if not waterWalkBP then
                 waterWalkBP = Instance.new("BodyPosition")
                 waterWalkBP.MaxForce = Vector3.new(0, 40000, 0)
                 waterWalkBP.P = 5000
-                waterWalkBP.Position = Vector3.new(hrp.Position.X, 3, hrp.Position.Z)
                 waterWalkBP.Parent = hrp
-            else
-                waterWalkBP.Position = Vector3.new(hrp.Position.X, 3, hrp.Position.Z)
             end
-        else
-            if waterWalkBP then waterWalkBP:Destroy(); waterWalkBP = nil end
+            waterWalkBP.Position = Vector3.new(hrp.Position.X, 3, hrp.Position.Z)
+        elseif waterWalkBP then
+            waterWalkBP:Destroy(); waterWalkBP = nil
         end
-    else
-        if waterWalkBP then waterWalkBP:Destroy(); waterWalkBP = nil end
+    elseif waterWalkBP then
+        waterWalkBP:Destroy(); waterWalkBP = nil
     end
 end)
 
+-- NoClip
 RunService.Stepped:Connect(function()
-    if State.NoClip and p.Character then
-        for _, part in ipairs(p.Character:GetDescendants()) do
-            if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
+    if State.NoClip then
+        local char = p.Character
+        if char then
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
+            end
         end
     end
 end)
 
+-- Infinite Jump
 UserInput.JumpRequest:Connect(function()
-    if State.InfiniteJump and p.Character then
-        local h = p.Character:FindFirstChildOfClass("Humanoid")
+    if State.InfiniteJump then
+        local char = p.Character
+        local h = char and char:FindFirstChildOfClass("Humanoid")
         if h then h:ChangeState(Enum.HumanoidStateType.Jumping) end
     end
 end)
 
+-- Anti-AFK
+p.Idled:Connect(function()
+    if getgenv().AntiAFK == false then return end
+    VirtualUser:CaptureController()
+    VirtualUser:ClickButton2(Vector2.new())
+end)
+
+-- Dash
 task.spawn(function()
     while getgenv().GOSHA_RUNNING do
         task.wait(3)
-        if State.AutoDash and p.Character then
-            pcall(function() ReplicatedStorage.Remotes.CommF_:InvokeServer("Dash") end)
-        end
+        if State.AutoDash then pcall(function() CommF:InvokeServer("Dash") end) end
     end
 end)
 
+-- Слежка за игроком
 task.spawn(function()
     while getgenv().GOSHA_RUNNING do
         task.wait(0.2)
-        if Config.FollowTarget and Config.FollowTarget.Character then
-            local hum = Config.FollowTarget.Character:FindFirstChildOfClass("Humanoid")
+        local t = Config.FollowTarget
+        if t and t.Character then
+            local hum = t.Character:FindFirstChildOfClass("Humanoid")
             if hum then workspace.CurrentCamera.CameraSubject = hum end
         end
     end
@@ -636,184 +810,323 @@ end)
 
 p.CharacterAdded:Connect(function(char)
     task.wait(2)
-    for obj, _ in pairs(espCache) do removeESP(obj) end
+    for obj in pairs(espCache) do removeESP(obj) end
+    local h = char:FindFirstChildOfClass("Humanoid")
+    if h then h.WalkSpeed = Config.WalkSpeed end
 end)
 
--- ============= ОСНОВНОЙ ЦИКЛ =============
+-- ===== ЦИКЛ АТАКИ (быстрый) =====
 task.spawn(function()
-    local lastESP, lastFarm, lastChest, lastBerry, lastStore = 0, 0, 0, 0, 0
-    local chestFailCount = 0  -- Счётчик неудач для сундуков
-    
     while getgenv().GOSHA_RUNNING do
-        task.wait(0.15)
-        local now = tick()
+        task.wait(Config.FarmDelay)
+        local hrp = getHRP()
+        if hrp then
+            if State.KillAura then
+                local target = getFarmTarget()
+                if target then
+                    equipBest()
+                    attack()
+                end
+            end
+            if State.AutoFarm or State.AutoFarmAir then
+                local target = getFarmTarget()
+                if target then
+                    equipBest()
+                    attack()
+                end
+            end
+            if State.AutoBoss then
+                local bosses = getAllBosses()
+                local best, dist = nil, math.huge
+                for _, b in ipairs(bosses) do
+                    local r = b:FindFirstChild("HumanoidRootPart")
+                    if r then
+                        local d = (r.Position - hrp.Position).Magnitude
+                        if d < dist then best, dist = b, d end
+                    end
+                end
+                if best and dist < 40 then
+                    equipBest()
+                    attack()
+                end
+            end
+            if State.AutoClick then
+                VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+                VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+            end
+            if State.AutoHaki then
+                pcall(function() CommF:InvokeServer("Buso") end)
+                pcall(function() CommF:InvokeServer("Ken", true) end)
+            end
+        end
+    end
+end)
 
+-- ===== ЦИКЛ ПЕРЕМЕЩЕНИЯ =====
+task.spawn(function()
+    local lastFarm, lastBring = 0, 0
+    while getgenv().GOSHA_RUNNING do
+        task.wait(0.1)
+        local now = tick()
+        local hrp = getHRP()
+
+        -- Авто-квест
+        if Config.AutoQuest and (State.AutoFarm or State.AutoFarmAir) and now - lastFarm > 5 then
+            lastFarm = now
+            local lvl = getPlayerLevel()
+            local bestMob, bestLvl = nil, -1
+            for name, data in pairs(QUEST_DATA) do
+                if data.lvl <= lvl + 10 and data.lvl > bestLvl then bestMob, bestLvl = name, data.lvl end
+            end
+            if bestMob then
+                pcall(function() CommF:InvokeServer("StartQuest", QUEST_DATA[bestMob].q, QUEST_DATA[bestMob].lvl) end)
+            end
+        end
+
+        -- Движение к мобу
+        if (State.AutoFarm or State.AutoFarmAir) and hrp and now - lastFarm > 0.2 then
+            local target = getFarmTarget()
+            if target then
+                local root = target:FindFirstChild("HumanoidRootPart")
+                if root then
+                    local d = (root.Position - hrp.Position).Magnitude
+                    if d > 12 then
+                        local goal
+                        if State.AutoFarmAir then
+                            goal = root.CFrame * CFrame.new(0, Config.AirFarmHeight, 3)
+                        else
+                            local a = math.rad(math.random(0, 360))
+                            goal = root.CFrame * CFrame.new(math.cos(a) * 6, 0, math.sin(a) * 6)
+                        end
+                        flyTo(hrp, goal, 0.35)
+                    end
+                end
+            end
+        end
+
+        -- Mob Magnet
+        if Config.BringMobs and (State.AutoFarm or State.AutoFarmAir or State.KillAura) and hrp and now - lastBring > 0.4 then
+            lastBring = now
+            for _, m in ipairs(getAllMobs()) do
+                local root = m:FindFirstChild("HumanoidRootPart")
+                if root and (root.Position - hrp.Position).Magnitude < Config.BringRadius then
+                    pcall(function()
+                        root.CFrame = hrp.CFrame * CFrame.new(randFloat(-8, 8), 0, randFloat(-8, 8))
+                    end)
+                end
+            end
+        end
+
+        -- Боссы
+        if State.AutoBoss and hrp and now - lastFarm > 0.3 then
+            local bosses = getAllBosses()
+            local best, dist = nil, math.huge
+            for _, b in ipairs(bosses) do
+                local r = b:FindFirstChild("HumanoidRootPart")
+                if r then
+                    local d = (r.Position - hrp.Position).Magnitude
+                    if d < dist then best, dist = b, d end
+                end
+            end
+            if best and dist > 15 then
+                local r = best:FindFirstChild("HumanoidRootPart")
+                flyTo(hrp, r.CFrame * CFrame.new(0, 0, 6), 0.5)
+            end
+        end
+    end
+end)
+
+-- ===== ЦИКЛ СБОРА =====
+task.spawn(function()
+    local lastChest, lastBerry, lastStore, lastESP = 0, 0, 0, 0
+    local chestFails = 0
+    local berryWarned = false
+
+    while getgenv().GOSHA_RUNNING do
+        task.wait(0.1)
+        local now = tick()
+        local hrp = getHRP()
+
+        -- ESP
         if now - lastESP > 0.5 then
             lastESP = now
             if State.ESP_Mobs then for _, m in ipairs(getAllMobs()) do applyESP(m, Color3.fromRGB(255, 60, 60)) end end
             if State.ESP_Players then
                 for _, plr in ipairs(Players:GetPlayers()) do
-                    local char = getPlayerCharacter(plr)
-                    if char then
-                        local hp, maxHp, lvl, fruit = getPlayerInfo(plr)
-                        applyESP(char, Color3.fromRGB(60, 220, 60), plr.Name .. " HP:" .. hp .. " Lv:" .. lvl .. " " .. fruit)
+                    local char = plr.Character
+                    if char and plr ~= p and char:FindFirstChild("HumanoidRootPart") then
+                        local h = char:FindFirstChildOfClass("Humanoid")
+                        local hp = h and math.floor(h.Health) or 0
+                        applyESP(char, Color3.fromRGB(60, 220, 60), plr.Name .. " HP:" .. hp)
                     end
                 end
             end
-            if State.ESP_Fruits then for _, obj in ipairs(getAllFruits()) do applyESP(obj, Color3.fromRGB(255, 180, 60)) end end
-            if State.ESP_Berries then for _, obj in ipairs(getNearbyBerries()) do applyESP(obj, Color3.fromRGB(180, 100, 255)) end end
-            if State.ESP_Chests then for _, obj in ipairs(getAllChests()) do applyESP(obj, Color3.fromRGB(255, 220, 60)) end end
-            if State.ESP_Bosses then for _, obj in ipairs(getAllBosses()) do applyESP(obj, Color3.fromRGB(255, 0, 150)) end end
-            for obj, _ in pairs(espCache) do if not obj.Parent then removeESP(obj) end end
+            if State.ESP_Fruits then for _, o in ipairs(getAllFruits()) do applyESP(o, Color3.fromRGB(255, 180, 60)) end end
+            if State.ESP_Berries then for _, o in ipairs(getAllBerries()) do applyESP(o, Color3.fromRGB(180, 100, 255)) end end
+            if State.ESP_Chests then for _, o in ipairs(getAllChests()) do applyESP(o, Color3.fromRGB(255, 220, 60)) end end
+            if State.ESP_Gifts then for _, o in ipairs(getAllGifts()) do applyESP(o, Color3.fromRGB(255, 80, 80), "GIFT") end end
+            if State.ESP_Bosses then for _, o in ipairs(getAllBosses()) do applyESP(o, Color3.fromRGB(255, 0, 150)) end end
+            for obj in pairs(espCache) do if not obj.Parent then removeESP(obj) end end
         end
 
-        if (State.AutoFarm or State.AutoFarmAir) and now - lastFarm > Config.FarmDelay then
-            lastFarm = now
-            local char = p.Character
-            if char and char:FindFirstChild("HumanoidRootPart") then
-                local hrp = char.HumanoidRootPart
-                local mobs = getAllMobs()
-                local best, dist = nil, math.huge
-                for _, m in ipairs(mobs) do
-                    local match = Config.TargetMob == "Auto" or m.Name:lower():find(Config.TargetMob:lower())
-                    if match then
-                        local d = (m.HumanoidRootPart.Position - hrp.Position).Magnitude
-                        if d < dist then best, dist = m, d end
-                    end
-                end
-                if best then
-                    local targetCF = State.AutoFarmAir and (best.HumanoidRootPart.CFrame * CFrame.new(0, Config.AirFarmHeight, 3)) or safePosition(best.HumanoidRootPart.CFrame, 3)
-                    flyTo(hrp, targetCF, 0.5)
-                    local weapon = getWeapon(); if weapon then pcall(function() weapon:Activate() end) end
-                    if State.AutoFarmAir then pcall(function() firetouchinterest(hrp, best.HumanoidRootPart, 0); task.wait(); firetouchinterest(hrp, best.HumanoidRootPart, 1) end) end
-                    VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1); task.wait(Config.FarmDelay * 0.3); VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1)
-                end
-            end
-        end
-
-        -- ===== УЛУЧШЕННЫЙ AUTO CHEST =====
-        if State.AutoChest and now - lastChest > Config.ChestDelay then
+        -- Сундуки
+        if State.AutoChest and hrp and now - lastChest > Config.ChestDelay then
             lastChest = now
-            local char = p.Character
-            if char and char:FindFirstChild("HumanoidRootPart") then
-                local hrp = char.HumanoidRootPart
-                local chests = getAllChests()
-                
-                -- Ищем ближайший сундук в радиусе ChestRange
-                local best, dist = nil, math.huge
-                for _, c in ipairs(chests) do
-                    local pos = getChestPosition(c)
-                    if pos then
-                        local d = (pos - hrp.Position).Magnitude
-                        if d < dist and d < Config.ChestRange then 
-                            best, dist = c, d 
-                        end
-                    end
+            local best, dist = nil, math.huge
+            for _, c in ipairs(getAllChests()) do
+                local part = getChestPart(c)
+                if part then
+                    local d = (part.Position - hrp.Position).Magnitude
+                    if d < dist and d <= Config.ChestRange then best, dist = c, d end
                 end
-                
-                if best then
-                    local pos = getChestPosition(best)
-                    if pos then
-                        -- Проверка: если сундук близко (меньше 15 studs) — считаем что долетели
-                        if dist < 15 then
-                            chestFailCount = 0
-                            -- Просто ждём, чтобы игра обработала сбор
-                            task.wait(0.3)
-                        else
-                            -- Летим к сундуку
-                            flyTo(hrp, CFrame.new(pos + Vector3.new(0, 2, 0)), 0.4)
-                            task.wait(0.2)
-                            
-                            -- Проверяем долетели ли
-                            local newDist = (getChestPosition(best) or pos - hrp.Position).Magnitude
-                            if newDist > 20 then
-                                chestFailCount = chestFailCount + 1
-                                -- Если не долетели 3 раза — увеличиваем диапазон
-                                if chestFailCount >= Config.ChestRetryCount then
-                                    chestFailCount = 0
-                                    task.wait(1)
-                                end
-                            else
-                                chestFailCount = 0
-                            end
-                        end
+            end
+            if best then
+                local part = getChestPart(best)
+                if part then
+                    if dist > 12 then
+                        flyTo(hrp, CFrame.new(part.Position + Vector3.new(0, 2, 0)), 0.35)
                     end
-                else
-                    -- Нет сундуков рядом — ждём
-                    task.wait(0.5)
+                    local cd = part:FindFirstChildWhichIsA("ClickDetector", true)
+                    if cd then pcall(fireclickdetector, cd) end
+                    pcall(firetouchinterest, hrp, part, 0)
+                    pcall(firetouchinterest, hrp, part, 1)
+                    if dist > 12 then
+                        chestFails = chestFails + 1
+                        if chestFails >= Config.ChestRetryCount then chestFails = 0 end
+                    else
+                        chestFails = 0
+                    end
                 end
             end
         end
 
-        if State.AutoBerryFarm and now - lastBerry > 2 then
+        -- Ягоды
+        if State.AutoBerryFarm and hrp and now - lastBerry > 1.5 then
             lastBerry = now
-            local char = p.Character
-            if char and char:FindFirstChild("HumanoidRootPart") then
-                local hrp = char.HumanoidRootPart
-                local berries = getNearbyBerries()
+            local berries = getAllBerries()
+            if #berries == 0 then
+                if not berryWarned then
+                    berryWarned = true
+                    Rayfield:Notify({Title="Ягоды", Content="На сервере рядом нет ягод", Duration=4})
+                end
+            else
+                berryWarned = false
                 local best, dist = nil, math.huge
                 for _, b in ipairs(berries) do
-                    local h = b:FindFirstChild("Handle") or b.PrimaryPart
-                    if h then
-                        local d = (h.Position - hrp.Position).Magnitude
-                        if d < dist then best, dist = b, d end
-                    end
+                    local h = getChestPart(b)
+                    if h then local d = (h.Position - hrp.Position).Magnitude; if d < dist then best, dist = b, d end end
                 end
                 if best then
-                    local h = best:FindFirstChild("Handle") or best.PrimaryPart
-                    flyTo(hrp, h.CFrame * CFrame.new(0, 0, 3), 0.4)
+                    local h = getChestPart(best)
+                    if h and dist > 8 then flyTo(hrp, h.CFrame * CFrame.new(0, 0, 3), 0.35) end
                 end
             end
         end
 
-        if State.AutoBoss and now - lastFarm > Config.FarmDelay then
-            lastFarm = now
-            local char = p.Character
-            if char and char:FindFirstChild("HumanoidRootPart") then
-                local bosses = getAllBosses()
-                local hrp = char.HumanoidRootPart
-                local best, dist = nil, math.huge
-                for _, b in ipairs(bosses) do local d = (b.HumanoidRootPart.Position - hrp.Position).Magnitude; if d < dist then best, dist = b, d end end
-                if best then
-                    safeTP(hrp, safePosition(best.HumanoidRootPart.CFrame, 5))
-                    local weapon = getWeapon(); if weapon then pcall(function() weapon:Activate() end) end
-                    VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1); task.wait(Config.FarmDelay * 0.3); VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1)
-                end
-            end
-        end
-
+        -- Склад фруктов
         if State.AutoStore and now - lastStore > 5 then
             lastStore = now
             pcall(function()
-                local inv = ReplicatedStorage.Remotes.CommF_:InvokeServer("getInventory")
+                local inv = CommF:InvokeServer("getInventory")
                 if inv then
                     for name, data in pairs(inv) do
-                        if data.Type == "Blox Fruit" and data.Value <= 999999 then
-                            ReplicatedStorage.Remotes.CommF_:InvokeServer("StoreFruit", name)
+                        if data.Type == "Blox Fruit" and data.Value <= 1000000 then
+                            CommF:InvokeServer("StoreFruit", name)
                         end
                     end
                 end
             end)
         end
 
-        if State.AutoHaki and p.Character then
-            pcall(function() ReplicatedStorage.Remotes.CommF_:InvokeServer("Buso") end)
-            pcall(function() ReplicatedStorage.Remotes.CommF_:InvokeServer("Ken", true) end)
+        -- Статы
+        if State.AutoStat then
+            pcall(function() CommF:InvokeServer("AddPoint", "Melee", 1) end)
+            pcall(function() CommF:InvokeServer("AddPoint", "Defense", 1) end)
+            task.wait(0.4)
         end
-
-        if State.AutoClick then VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1); VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1) end
     end
 end)
 
-p.Idled:Connect(function()
-    if getgenv().AntiAFK ~= false then VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1); VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1) end
+-- ===== ЦИКЛ ПОДАРКОВ =====
+task.spawn(function()
+    local collecting = false
+    while getgenv().GOSHA_RUNNING do
+        task.wait(1)
+        local t = os.date("*t")
+        local left = (60 - t.min) * 60 - t.sec
+        local active = State.AutoGift or (getgenv().GiftForce == true)
+        if not active then collecting = false; continue end
+        if left <= Config.GiftLeadTime or getgenv().GiftForce then
+            if collecting then continue end
+            collecting = true
+            getgenv().GiftForce = false
+            local hrp = getHRP()
+            if hrp then
+                Rayfield:Notify({Title="Подарки", Content="Старт сбора по точкам", Duration=4})
+                -- Сначала то, что уже нашли в мире
+                for _, g in ipairs(getAllGifts()) do
+                    local part = getChestPart(g)
+                    if part then
+                        pcall(flyTo, hrp, part.CFrame, 0.3)
+                        local cd = part:FindFirstChildWhichIsA("ClickDetector", true)
+                        if cd then pcall(fireclickdetector, cd) end
+                        pcall(firetouchinterest, hrp, part, 0)
+                        pcall(firetouchinterest, hrp, part, 1)
+                        task.wait(0.2)
+                    end
+                end
+                -- Потом обход всех точек
+                for _, point in ipairs(GIFT_POINTS) do
+                    if not getgenv().GOSHA_RUNNING then break end
+                    local cur = getHRP()
+                    if not cur then break end
+                    pcall(flyTo, cur, point, 0.6)
+                    for _, g in ipairs(getAllGifts()) do
+                        local part = getChestPart(g)
+                        if part and (part.Position - cur.Position).Magnitude < 80 then
+                            local cd = part:FindFirstChildWhichIsA("ClickDetector", true)
+                            if cd then pcall(fireclickdetector, cd) end
+                            pcall(firetouchinterest, cur, part, 0)
+                            pcall(firetouchinterest, cur, part, 1)
+                        end
+                    end
+                    task.wait(Config.GiftWait)
+                end
+                Rayfield:Notify({Title="Подарки", Content="Проход завершён", Duration=4})
+            end
+            collecting = false
+            task.wait(5)
+        end
+    end
 end)
 
-p.CharacterAdded:Connect(function(char)
-    task.wait(1)
-    local h = char:FindFirstChildOfClass("Humanoid")
-    if h then h.WalkSpeed = Config.WalkSpeed end
+-- ===== HUD ОБНОВЛЕНИЕ =====
+task.spawn(function()
+    while getgenv().GOSHA_RUNNING do
+        task.wait(0.5)
+        local t = os.date("*t")
+        local left = (60 - t.min) * 60 - t.sec
+        local farm = State.AutoFarm and "ON" or (State.AutoFarmAir and "AIR" or "off")
+        local mode = State.KillAura and "AURA" or farm
+        hudLabel.Text = string.format(
+            "Gosha HUB v17.0\nFarm: %s | Chest: %s | Berry: %s\nGift: %s | До подарков: %02d:%02d\nУровень: %d | Мобов: %d",
+            mode,
+            State.AutoChest and "ON" or "off",
+            State.AutoBerryFarm and "ON" or "off",
+            State.AutoGift and "WAIT" or "off",
+            math.floor(left / 60), left % 60,
+            getPlayerLevel(), #getAllMobs()
+        )
+    end
 end)
 
-Rayfield:Notify({ Title = "Gosha HUB v16.3", Content = "Auto Chest исправлен! Теперь не останавливается.", Duration = 5 })
-warn("[Gosha HUB v16.3] Загружено успешно")
+getgenv().GOSHA_CLEANUP_FULL = function()
+    getgenv().GOSHA_RUNNING = false
+    pcall(function() for obj in pairs(espCache) do removeESP(obj) end end)
+    pcall(function() if flyVel then flyVel:Destroy() end if flyGyro then flyGyro:Destroy() end end)
+    pcall(function() if waterWalkBP then waterWalkBP:Destroy() end end)
+    pcall(function() hud:Destroy() end)
+end
+
+Rayfield:Notify({ Title = "Gosha HUB v17.0", Content = "Фарм переписан, подарки по xx:00, ягоды с проверкой.", Duration = 6 })
+warn("[Gosha HUB v17.0] Загружено успешно")
