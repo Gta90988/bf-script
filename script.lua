@@ -1,4 +1,4 @@
---[[ GOSHA HUB v25.0 - PvP-farm + hit registration + ESP v2 (Drawing) | Xeno ]]
+--[[ GOSHA HUB v26.0 - REAL hit registration: no fake mob TP + server pos sync | Xeno ]]
 -- Перезапуск без утечек: чистим прошлую версию и выдаём новый run-id
 if getgenv().GOSHA_HUB then pcall(function() getgenv().GOSHA_HUB:Destroy() end) end
 if getgenv().GOSHA_CLEANUP_FULL then pcall(getgenv().GOSHA_CLEANUP_FULL) end
@@ -6,7 +6,7 @@ if getgenv().GOSHA_CLEANUP_FULL then pcall(getgenv().GOSHA_CLEANUP_FULL) end
 local RUN = {}
 getgenv().GOSHA_RUN_ID = RUN
 getgenv().GOSHA_RUNNING = true
-getgenv().GOSHA_VER = "25.0"
+getgenv().GOSHA_VER = "26.0"
 getgenv().GiftForce = false
 
 local function alive()
@@ -54,9 +54,10 @@ end
 
 -- ===== КОНФИГ =====
 local C = {
-    Delay = 0.05, Radius = 600, KeepDist = 7, AirH = 10,
+    Delay = 0.05, Radius = 600, KeepDist = 4, AirH = 10,
     Bring = true, BringR = 220, BringMax = 8, AuraR = 90,
-    Combat = true, Dodge = true, Aim = true, Strafe = 26,
+    Combat = true, Dodge = true, Aim = true, Strafe = 12,
+    AtkCd = 0.16, SyncDelay = 0.14,
     Skills = true, SkillCd = 0.6, AutoQuest = true, Target = "Auto", BL = "",
     AnyMob = false, LegacySkills = false,
     Weapon = "Auto", FlySpeed = 60, WalkSpeed = 16, ESPD = 3000, ESPItems = 60,
@@ -464,7 +465,7 @@ local function validMob(m)
     if black(m.Name) then return false end
     local h = m:FindFirstChildOfClass("Humanoid")
     if not h or h.Health <= 0 then return false end
-    return m:FindFirstChild("HumanoidRootPart") ~= nil
+    return (m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("HumanoidRootPart", true)) ~= nil
 end
 
 -- ===== КЭШ СКАНОВ =====
@@ -744,11 +745,11 @@ local function targetList()
     local wantBoss = S.Boss
     local hpos = h.Position
     local mobPos = e.mobPos.Position
-    local auraLim = math.max(C.AuraR, (C.Bring and C.BringR) or 0)
+    local auraLim = C.AuraR
     local out = {}
     for _, m in ipairs(enemies()) do
         if validMob(m) then
-            local r = m:FindFirstChild("HumanoidRootPart")
+            local r = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("HumanoidRootPart", true)
             if r and r:IsA("BasePart") then
                 local boss = isBoss(m.Name)
                 local pos = r.Position
@@ -787,7 +788,7 @@ local function targetList()
 end
 
 -- ===== TP + ПРИОРИТЕТЫ НАВИГАЦИИ =====
-local PRIO = { chest = 3, berry = 4, farm = 5, boss = 5, gift = 6, manual = 10 }
+local PRIO = { chest = 3, berry = 4, farm = 5, boss = 5, gift = 6, combat = 7, manual = 10 }
 local tpGoal, tpUntil, tpRetry = nil, 0, 0
 local nav = { owner = nil, untilT = 0, priority = 0 }
 
@@ -999,6 +1000,14 @@ local function aimAt(pos)
     end
 end
 
+-- Остановить пешее автодвижение (Humanoid:MoveTo), не трогая ручное управление.
+local function stopWalk()
+    local ch = p.Character
+    local h = ch and ch:FindFirstChild("HumanoidRootPart")
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if h and hum then pcall(function() hum:MoveTo(h.Position) end) end
+end
+
 local function clickAt(pos)
     local cam = workspace.CurrentCamera
     local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
@@ -1016,21 +1025,26 @@ local function clickAt(pos)
     end)
 end
 
--- Атака: Activate() + клик VU точно по экранной позиции цели (а не в центр экрана).
-local function attack(pos)
+-- Атака v3: ОДИН Activate() за удар (без второго VU-клика, который сбрасывал
+-- анимацию/удар), с доворотом персонажа и камеры. waitFrame — дать кадру
+-- отрисоваться, чтобы направление удара (камера/mouse.Hit) успело обновиться.
+local function attack(pos, waitFrame)
     local ch = p.Character
-    if not ch then return end
+    if not ch then return false end
     local t = ch:FindFirstChildOfClass("Tool")
     if not t then
         ensureEquip(true)
         t = ch:FindFirstChildOfClass("Tool")
-        if not t then return end
+        if not t then return false end
     end
     if pos then aimAt(pos) end
+    if waitFrame and pos then
+        pcall(function() RunService.RenderStepped:Wait() end)
+    end
     local cd = t:FindFirstChild("Cooldown")
     if cd and cd:IsA("NumberValue") then pcall(function() cd.Value = 0 end) end
-    pcall(function() t:Activate() end)
-    clickAt(pos)
+    local ok = pcall(function() t:Activate() end)
+    return ok
 end
 
 -- Реальные скиллы Blox Fruits — это клавиши Z/X/C у надетого инструмента.
@@ -1136,6 +1150,7 @@ end
 -- ===== БОЙ / АТАКА =====
 local hakiOn = false
 local combatFleeUntil = 0
+local combatBusyUntil = 0
 local giftBusy = false
 local function hasBuso()
     local ch = p.Character
@@ -1160,15 +1175,17 @@ local function equippedKind()
     return t and toolKind(t) or "Other"
 end
 
+-- Реальные (консервативные) дистанции удара: лучше стоять ближе и попадать,
+-- чем махать с 7-10 st и промахиваться из-за лага сервера/хитбокса.
 local function attackRange(kind)
-    if kind == "Gun" then return 75 elseif kind == "Fruit" then return 34
-    elseif kind == "Sword" then return 11 elseif kind == "Melee" then return 9 end
-    return 10
+    if kind == "Gun" then return 60 elseif kind == "Fruit" then return 30
+    elseif kind == "Sword" then return 9 elseif kind == "Melee" then return 7 end
+    return 7
 end
 
 local function orbitDistance(kind)
-    if kind == "Gun" then return 26 elseif kind == "Fruit" then return 14 end
-    return math.clamp(C.KeepDist, 4, 9)
+    if kind == "Gun" then return 24 elseif kind == "Fruit" then return 11 end
+    return math.clamp(C.KeepDist, 2.5, 6)
 end
 
 local function fireProximity(obj, part)
@@ -1179,11 +1196,14 @@ local function fireProximity(obj, part)
 end
 
 guard("combat", function()
-    local lastSkill, lastClick, lastBuso, lastEngageTp = 0, 0, 0, 0
+    local lastSkill, lastAtk, lastBuso, lastEngageTp = 0, 0, 0, 0
     local orbitDir, orbitFlipT = 1, 0
     local lastHp = nil
     local atkIdx = 0
     local fleeReady = 0
+    local stabilizeUntil = 0
+    local evadeUntil = 0
+    local walking, lastWalk = false, 0
     while alive() do
         task.wait(C.Delay)
         local now = tick()
@@ -1203,9 +1223,11 @@ guard("combat", function()
         local farmWanted = (S.Farm or S.Air) and farmAllowed()
         local active = farmWanted or S.Aura or S.Boss
         if not active then
-            lastHp, combatFleeUntil = nil, 0
-            if S.Click and now - lastClick > 0.15 then
-                lastClick = now
+            if walking then walking = false; stopWalk() end
+            lastHp, combatFleeUntil, combatBusyUntil = nil, 0, 0
+            stabilizeUntil = 0
+            if S.Click and now - lastAtk >= C.AtkCd then
+                lastAtk = now
                 attack(nil)
             end
             continue
@@ -1247,9 +1269,15 @@ guard("combat", function()
             end
         end
         if #usable == 0 then
+            if walking then walking = false; stopWalk() end
             lastHp = human.Health
+            combatBusyUntil = 0
+            stabilizeUntil = 0
             continue
         end
+        -- пока идёт бой, сборщики (сундуки/ягоды/мув-луп) не должны утаскивать
+        -- персонажа с позиции удара
+        combatBusyUntil = tick() + 0.5
 
         local target = usable[1]
         local tpos = target.r.Position
@@ -1265,7 +1293,9 @@ guard("combat", function()
             local side = Vector3.new(-away.Unit.Z, 0, away.Unit.X) * orbitDir
             local dp = hpos + side * 10 + away.Unit * 3
             dp = Vector3.new(dp.X, hpos.Y + 2.5, dp.Z)
+            if walking then walking = false; stopWalk() end
             tpGoal = nil
+            evadeUntil = now + 0.35
             pcall(function()
                 h.AssemblyLinearVelocity = Vector3.zero
                 h.CFrame = CFrame.lookAt(dp, Vector3.new(tpos.X, dp.Y, tpos.Z))
@@ -1282,6 +1312,7 @@ guard("combat", function()
         if not flying and C.Dodge and hpFrac < 0.32 and now > combatFleeUntil and now > fleeReady then
             combatFleeUntil = now + 1.3
             fleeReady = now + 4.5
+            if walking then walking = false; stopWalk() end
             tpGoal = nil
             pcall(function()
                 h.AssemblyLinearVelocity = Vector3.zero
@@ -1299,78 +1330,117 @@ guard("combat", function()
             continue
         end
 
-        local airY = S.Air and C.AirH or 0
-        if S.Air and kind == "Melee" then orbitR = math.min(orbitR, 4) end
+        -- Для ближнего боя в воздухе опускаемся ниже: на высоте 10+ st
+        -- хитбокс Melee/Sword физически не достаёт до моба.
+        local airY = 0
+        if S.Air then
+            if kind == "Gun" or kind == "Fruit" then airY = C.AirH else airY = 3 end
+        end
         local dx, dz = tpos.X - hpos.X, tpos.Z - hpos.Z
         local flatDist = math.sqrt(dx * dx + dz * dz)
-        local approach = (kind == "Gun" or kind == "Fruit") and atkR * 0.7 or orbitR + 1
-        if flying then
-            aimAt(tpos)
-        elseif flatDist > approach then
-            if now - lastEngageTp > 0.12 then
-                lastEngageTp = now
-                local dir = Vector3.new(hpos.X - tpos.X, 0, hpos.Z - tpos.Z)
-                if dir.Magnitude < 0.5 then dir = Vector3.new(0, 0, 1) end
-                dir = dir.Unit
-                local dest = Vector3.new(tpos.X + dir.X * orbitR, tpos.Y + airY, tpos.Z + dir.Z * orbitR)
-                tpGoal = nil
-                if tp(CFrame.lookAt(dest, Vector3.new(tpos.X, dest.Y, tpos.Z)), nil, nil, 0, 0) then
-                    tpGoal = nil
-                    hpos = h.Position
-                    dist = (tpos - hpos).Magnitude
-                    local ndx, ndz = tpos.X - hpos.X, tpos.Z - hpos.Z
-                    flatDist = math.sqrt(ndx * ndx + ndz * ndz)
-                end
-            end
-        elseif C.Combat then
-            -- PvP-кружение (strafe) вокруг цели
-            if now > orbitFlipT then
-                orbitFlipT = now + math.random(10, 24) * 0.1
-                orbitDir = -orbitDir
-            end
-            local flat = Vector3.new(hpos.X - tpos.X, 0, hpos.Z - tpos.Z)
-            local radius = flat.Magnitude
-            if radius < 0.1 then flat = Vector3.new(orbitR, 0, 0); radius = orbitR end
-            local radial = flat.Unit
-            local tangent = Vector3.new(-radial.Z, 0, radial.X) * orbitDir
-            local step = math.min(C.Delay, 0.1) * C.Strafe
-            local nextFlat = flat + tangent * step + radial * ((orbitR - radius) * 0.35)
-            local nextPos = Vector3.new(tpos.X + nextFlat.X, tpos.Y + airY, tpos.Z + nextFlat.Z)
-            tpGoal = nil
-            pcall(function()
-                h.AssemblyLinearVelocity = Vector3.zero
-                h.CFrame = CFrame.lookAt(nextPos, Vector3.new(tpos.X, nextPos.Y, tpos.Z))
-            end)
-            hpos = h.Position
-            dist = (tpos - hpos).Magnitude
-        else
-            aimAt(tpos)
-        end
+        local approach = orbitR + 1.2
 
-        -- Атака по нескольким целям в радиусе (очередь, чтобы не спамить одну)
-        local n = #usable
-        local hitCount = 0
-        local firstHitPos = nil
-        for i = 1, n do
-            local idx = ((atkIdx + i - 1) % n) + 1
-            local t = usable[idx]
-            if t.r and t.r.Parent then
-                local tp2 = t.r.Position
-                if (tp2 - h.Position).Magnitude <= atkR + 2 then
-                    attack(tp2)
-                    hitCount = hitCount + 1
-                    firstHitPos = tp2
-                    if hitCount >= 2 then
-                        atkIdx = idx
-                        break
+        if flying or now < evadeUntil then
+            if walking then walking = false; stopWalk() end
+            aimAt(tpos)
+        else
+            if flatDist > approach then
+                -- Подходим к НАСТОЯЩЕЙ позиции моба (серверной), а не двигаем моба.
+                if C.Bring and now - lastEngageTp > 0.1 then
+                    lastEngageTp = now
+                    local dir = Vector3.new(hpos.X - tpos.X, 0, hpos.Z - tpos.Z)
+                    if dir.Magnitude < 0.5 then dir = Vector3.new(0, 0, 1) end
+                    dir = dir.Unit
+                    local dest = Vector3.new(tpos.X + dir.X * orbitR, tpos.Y + airY, tpos.Z + dir.Z * orbitR)
+                    local faceY = tpos.Y + airY
+                    tpGoal = nil
+                    if tp(CFrame.lookAt(dest, Vector3.new(tpos.X, faceY, tpos.Z)), nil, "combat", 0.3, PRIO.combat) then
+                        if walking then walking = false; stopWalk() end
+                        tpGoal = nil
+                        -- не бьём сразу после телепорта: даём серверу принять нашу позицию
+                        stabilizeUntil = tick() + C.SyncDelay
+                        hpos = h.Position
+                        dist = (tpos - hpos).Magnitude
+                        local ndx, ndz = tpos.X - hpos.X, tpos.Z - hpos.Z
+                        flatDist = math.sqrt(ndx * ndx + ndz * ndz)
                     end
                 end
             end
+
+            if now < stabilizeUntil then
+                -- ждём синхронизации позиции, только доворачиваемся на цель
+                aimAt(tpos)
+            elseif flatDist > approach then
+                -- TP-сближение выключено/недоступно: идём к мобу пешком,
+                -- чтобы не махать в пустоту с дальней дистанции.
+                if now - lastWalk > 0.15 then
+                    lastWalk = now
+                    walking = true
+                    pcall(function() human:MoveTo(Vector3.new(tpos.X, hpos.Y, tpos.Z)) end)
+                end
+                aimAt(tpos)
+            elseif C.Combat then
+                if walking then walking = false; stopWalk() end
+                -- Небольшое кружение на месте, чтобы не терять хитбокс.
+                -- Шаг для ближнего боя ограничен, иначе персонаж «улетает»
+                -- от моба быстрее, чем сервер успевает обновить позицию.
+                if now > orbitFlipT then
+                    orbitFlipT = now + math.random(10, 24) * 0.1
+                    orbitDir = -orbitDir
+                end
+                local flat = Vector3.new(hpos.X - tpos.X, 0, hpos.Z - tpos.Z)
+                local radius = flat.Magnitude
+                if radius < 0.1 then flat = Vector3.new(orbitR, 0, 0); radius = orbitR end
+                local radial = flat.Unit
+                local tangent = Vector3.new(-radial.Z, 0, radial.X) * orbitDir
+                local step = math.min(C.Delay, 0.05) * C.Strafe
+                if kind ~= "Gun" and kind ~= "Fruit" then step = math.min(step, 0.3) end
+                local nextFlat = flat + tangent * step + radial * ((orbitR - radius) * 0.4)
+                local nextPos = Vector3.new(tpos.X + nextFlat.X, tpos.Y + airY, tpos.Z + nextFlat.Z)
+                tpGoal = nil
+                pcall(function()
+                    h.AssemblyLinearVelocity = Vector3.zero
+                    h.CFrame = CFrame.lookAt(nextPos, Vector3.new(tpos.X, nextPos.Y, tpos.Z))
+                end)
+                hpos = h.Position
+                dist = (tpos - hpos).Magnitude
+                local ndx, ndz = tpos.X - hpos.X, tpos.Z - hpos.Z
+                flatDist = math.sqrt(ndx * ndx + ndz * ndz)
+            else
+                if walking then walking = false; stopWalk() end
+                aimAt(tpos)
+            end
         end
-        if hitCount > 0 and C.Skills and now - lastSkill > C.SkillCd then
-            lastSkill = now
-            local skillPos = firstHitPos or tpos
-            task.spawn(function() pcall(useSkills, skillPos) end)
+
+        -- Удар: ОДИН Activate за цикл (C.AtkCd), только по цели в реальной
+        -- дальности оружия и после стабилизации позиции. Цели перебираются
+        -- по кругу, поэтому Kill Aura бьёт всех в радиусе по очереди.
+        now = tick()
+        if now >= stabilizeUntil and now - lastAtk >= C.AtkCd then
+            local hitList = {}
+            local hp = h.Position
+            for _, t in ipairs(usable) do
+                if t.r and t.r.Parent and validMob(t.m) then
+                    local tp2 = t.r.Position
+                    local d3 = (tp2 - hp).Magnitude
+                    local ok2 = d3 <= atkR
+                    if ok2 and kind ~= "Gun" and kind ~= "Fruit" then
+                        ok2 = math.abs(tp2.Y - hp.Y) <= atkR - 1
+                    end
+                    if ok2 then hitList[#hitList + 1] = t end
+                end
+            end
+            if #hitList > 0 then
+                atkIdx = (atkIdx % #hitList) + 1
+                local t = hitList[atkIdx]
+                local apex = t.r.Position
+                lastAtk = now
+                attack(apex, true)
+                if C.Skills and now - lastSkill >= C.SkillCd then
+                    lastSkill = now
+                    task.spawn(function() pcall(useSkills, apex) end)
+                end
+            end
         end
     end
 end)
@@ -1386,6 +1456,7 @@ guard("move", function()
         if not h then continue end
         local now = tick()
         if now < combatFleeUntil then continue end
+        local engaged = now < combatBusyUntil
 
         local farmWanted = (S.Farm or S.Air) and farmAllowed()
         if farmWanted and not giftBusy then
@@ -1394,17 +1465,17 @@ guard("move", function()
             local list = targetList()
             if #list > 0 then
                 local m = list[1]
-                if m.d > 70 and now - lastTp > 0.5 then
+                if C.Bring and not engaged and m.d > 70 and now - lastTp > 0.5 then
                     local airY = S.Air and C.AirH or 0
                     local dir = Vector3.new(h.Position.X - m.r.Position.X, 0, h.Position.Z - m.r.Position.Z)
                     if dir.Magnitude < 0.5 then dir = Vector3.new(0, 0, 1) end
                     dir = dir.Unit
-                    local dest = Vector3.new(m.r.Position.X + dir.X * 6, m.r.Position.Y + airY, m.r.Position.Z + dir.Z * 6)
+                    local dest = Vector3.new(m.r.Position.X + dir.X * 4, m.r.Position.Y + airY, m.r.Position.Z + dir.Z * 4)
                     if tp(CFrame.lookAt(dest, Vector3.new(m.r.Position.X, dest.Y, m.r.Position.Z)), nil, "farm", 0.15, PRIO.farm) then
                         lastTp = now
                     end
                 end
-            elseif now - lastTp > 0.8 then
+            elseif not engaged and now - lastTp > 0.8 then
                 -- целей в загруженной зоне нет: идём в точку квеста
                 local airY = S.Air and (C.AirH + 4) or 4
                 if tp(e.mobPos + Vector3.new(0, airY, 0), true, "farm", 0.2, PRIO.farm) then
@@ -1429,7 +1500,7 @@ guard("move", function()
             end
         end
 
-        if S.Boss and not giftBusy and now - lastBossTp > 0.7 then
+        if S.Boss and C.Bring and not giftBusy and not engaged and now - lastBossTp > 0.7 then
             local best, bd = nil, math.huge
             for _, m in ipairs(enemies()) do
                 if isBoss(m.Name) and validMob(m) then
@@ -1458,37 +1529,13 @@ guard("move", function()
     end
 end)
 
--- ===== МАГНИТ МОБОВ =====
-guard("magnet", function()
-    while alive() do
-        task.wait(0.22)
-        local h = hrp()
-        if C.Bring and h and not giftBusy and (S.Farm or S.Air or S.Aura or S.Boss) then
-            local list = targetList()
-            local cnt = 0
-            for _, m in ipairs(list) do
-                if cnt >= C.BringMax then break end
-                if not m.boss and m.r and m.r.Parent and m.d > 8 and m.d < C.BringR then
-                    if validMob(m.m) then
-                        cnt = cnt + 1
-                        local a = math.rad(math.random(0, 359))
-                        pcall(function()
-                            m.r.AssemblyLinearVelocity = Vector3.zero
-                            m.r.CFrame = CFrame.new(h.Position.X + math.cos(a) * 5.5, m.r.Position.Y, h.Position.Z + math.sin(a) * 5.5)
-                        end)
-                    end
-                end
-            end
-        end
-    end
-end)
-
 -- ===== СУНДУКИ =====
 guard("chest", function()
     while alive() do
         task.wait(C.ChestD)
         local h = hrp()
         if not S.Chest or not h or giftBusy then continue end
+        if tick() < combatBusyUntil then continue end
         local best, bd = nil, math.huge
         for _, c in ipairs(chests()) do
             if c.part and c.part.Parent then
@@ -1520,6 +1567,7 @@ guard("berry", function()
         task.wait(0.5)
         local h = hrp()
         if not S.Berry or not h or giftBusy then continue end
+        if tick() < combatBusyUntil then continue end
         local best, bd = nil, math.huge
         for _, b in ipairs(berries()) do
             if b.part and b.part.Parent then
@@ -2282,7 +2330,8 @@ local function buildDiagnostics()
         .. " GiftBusy=" .. tostring(giftBusy))
     add("combat", "Combat=" .. tostring(C.Combat) .. " Dodge=" .. tostring(C.Dodge)
         .. " Aim=" .. tostring(C.Aim) .. " kind=" .. tostring(equippedKind())
-        .. " AuraR=" .. tostring(C.AuraR))
+        .. " AuraR=" .. tostring(C.AuraR) .. " Bring=" .. tostring(C.Bring)
+        .. " AtkCd=" .. tostring(C.AtkCd) .. " Sync=" .. tostring(C.SyncDelay))
     add("speeds", "Delay=" .. tostring(C.Delay) .. " SkillCd=" .. tostring(C.SkillCd)
         .. " KeepDist=" .. tostring(C.KeepDist) .. " Strafe=" .. tostring(C.Strafe))
     add("scanFruits", #fruits(true))
@@ -2394,7 +2443,7 @@ local TABS = {
     { t = "toggle", n = "PvP-режим (кружение/антистан)", d = true, get = function() return C.Combat end, set = function(v) C.Combat = v end },
     { t = "toggle", n = "Уклонение от урона", d = true, get = function() return C.Dodge end, set = function(v) C.Dodge = v end },
     { t = "toggle", n = "Авто-прицел камеры", d = true, get = function() return C.Aim end, set = function(v) C.Aim = v end },
-    { t = "toggle", n = "Mob Magnet", d = true, get = function() return C.Bring end, set = function(v) C.Bring = v end },
+    { t = "toggle", n = "TP-сближение к цели (выкл — пешком)", d = true, get = function() return C.Bring end, set = function(v) C.Bring = v end },
     { t = "toggle", n = "Авто-квест", d = true, get = function() return C.AutoQuest end, set = function(v) C.AutoQuest = v end },
     { t = "toggle", n = "Авто-скиллы", d = true, get = function() return C.Skills end, set = function(v) C.Skills = v end },
     { t = "toggle", n = "Auto Haki (Buso+Ken)", d = true, get = function() return S.Haki end, set = function(v) S.Haki = v end },
@@ -2405,13 +2454,12 @@ local TABS = {
     { t = "dropdown", n = "Оружие", opts = { "Auto", "Melee", "Sword", "Gun", "Fruit" }, get = function() return C.Weapon end, set = function(v) C.Weapon = v ensureEquip(true) end },
     { t = "input", n = "Блэклист (через запятую)", d = "", set = function(v) C.BL = v end },
     { t = "slider", n = "Задержка атаки", r = { 1, 20 }, inc = 1, d = 5, sfx = " x0.01с", set = function(v) C.Delay = v * 0.01 end },
+    { t = "slider", n = "Кд между ударами", r = { 5, 60 }, inc = 1, d = 16, sfx = " x0.01с", set = function(v) C.AtkCd = v * 0.01 end },
     { t = "slider", n = "Кд скиллов", r = { 2, 20 }, inc = 1, d = 6, sfx = " x0.1с", set = function(v) C.SkillCd = v * 0.1 end },
-    { t = "slider", n = "Дистанция ближнего боя", r = { 4, 9 }, inc = 1, d = 7, sfx = " st", set = function(v) C.KeepDist = v end },
+    { t = "slider", n = "Дистанция ближнего боя", r = { 3, 6 }, inc = 1, d = 4, sfx = " st", set = function(v) C.KeepDist = v end },
     { t = "slider", n = "Радиус Kill Aura", r = { 30, 300 }, inc = 10, d = 90, sfx = " st", set = function(v) C.AuraR = v end },
-    { t = "slider", n = "Скорость кружения", r = { 0, 60 }, inc = 2, d = 26, sfx = "", set = function(v) C.Strafe = v end },
+    { t = "slider", n = "Скорость кружения", r = { 0, 40 }, inc = 2, d = 12, sfx = "", set = function(v) C.Strafe = v end },
     { t = "slider", n = "Радиус поиска", r = { 50, 900 }, inc = 10, d = 600, sfx = " st", set = function(v) C.Radius = v end },
-    { t = "slider", n = "Радиус магнита", r = { 100, 500 }, inc = 10, d = 220, sfx = " st", set = function(v) C.BringR = v end },
-    { t = "slider", n = "Макс. мобов (магнит)", r = { 1, 15 }, inc = 1, d = 8, set = function(v) C.BringMax = v end },
     { t = "slider", n = "Стоп на уровне", r = { 0, 2800 }, inc = 50, d = 0, sfx = " lvl", set = function(v) C.StopLvl = v end }
 }},
 { name = "Море", icon = "waves", items = {
@@ -2523,8 +2571,8 @@ local rayOk = false
 if useRayfield and Rayfield then
     local okW, Window = pcall(function()
         return Rayfield:CreateWindow({
-            Name = "Gosha HUB v25", Icon = "home", Theme = "Green",
-            LoadingTitle = "Gosha v25", ToggleUIKeybind = "K", KeySystem = false,
+            Name = "Gosha HUB v26", Icon = "home", Theme = "Green",
+            LoadingTitle = "Gosha v26", ToggleUIKeybind = "K", KeySystem = false,
             ConfigurationSaving = { Enabled = true, FolderName = "GoshaHub", FileName = "Config" }
         })
     end)
@@ -2614,7 +2662,7 @@ if not rayOk then
         title.Size = UDim2.new(1, -90, 1, 0)
         title.Position = UDim2.new(0, 12, 0, 0)
         title.BackgroundTransparency = 1
-        title.Text = "Gosha v25  [K]"
+        title.Text = "Gosha v26  [K]"
         title.Font = Enum.Font.GothamBold
         title.TextSize = 14
         title.TextColor3 = Color3.fromRGB(90, 245, 150)
@@ -2864,6 +2912,8 @@ getgenv().GOSHA_CLEANUP_FULL = function()
     tpGoal, tpUntil = nil, 0
     nav.owner, nav.untilT, nav.priority = nil, 0, 0
     giftBusy = false
+    combatBusyUntil = 0
+    combatFleeUntil = 0
 
     for o in pairs(esp) do delESP(o) end
     for o, l in pairs(tracers) do
@@ -2893,6 +2943,6 @@ getgenv().GOSHA_CLEANUP_FULL = function()
     getgenv().GOSHA_HUB = nil
 end
 
-log("загружено v25, bypass=" .. tostring(Anti.hooked))
-pcall(notify, "Gosha v25", "PvP-фарм + ESP v2 (Drawing) + квест-фикс готовы.", 6)
+log("загружено v26, bypass=" .. tostring(Anti.hooked))
+pcall(notify, "Gosha v26", "Hit-reg v3: без фейк-магнита, синхронизация TP и удар в упор.", 6)
 
