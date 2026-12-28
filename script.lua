@@ -1,4 +1,4 @@
---[[ GOSHA HUB v26.0 - REAL hit registration: no fake mob TP + server pos sync | Xeno ]]
+--[[ GOSHA HUB v27.1 - PvP Kill Aura (RegisterAttack/Hit) + farm/anticheat upgrade + berry fix | Xeno ]]
 -- Перезапуск без утечек: чистим прошлую версию и выдаём новый run-id
 if getgenv().GOSHA_HUB then pcall(function() getgenv().GOSHA_HUB:Destroy() end) end
 if getgenv().GOSHA_CLEANUP_FULL then pcall(getgenv().GOSHA_CLEANUP_FULL) end
@@ -6,7 +6,7 @@ if getgenv().GOSHA_CLEANUP_FULL then pcall(getgenv().GOSHA_CLEANUP_FULL) end
 local RUN = {}
 getgenv().GOSHA_RUN_ID = RUN
 getgenv().GOSHA_RUNNING = true
-getgenv().GOSHA_VER = "26.0"
+getgenv().GOSHA_VER = "27.1"
 getgenv().GiftForce = false
 
 local function alive()
@@ -55,16 +55,24 @@ end
 -- ===== КОНФИГ =====
 local C = {
     Delay = 0.05, Radius = 600, KeepDist = 4, AirH = 10,
-    Bring = true, BringR = 220, BringMax = 8, AuraR = 90,
+    Bring = true, AuraR = 90,
+    Magnet = true, MagnetR = 120, MagnetMax = 6,
+    Survive = true, RetreatHP = 55,
     Combat = true, Dodge = true, Aim = true, Strafe = 12,
     AtkCd = 0.16, SyncDelay = 0.14,
     Skills = true, SkillCd = 0.6, AutoQuest = true, Target = "Auto", BL = "",
     AnyMob = false, LegacySkills = false,
-    Weapon = "Auto", FlySpeed = 60, WalkSpeed = 16, ESPD = 3000, ESPItems = 60,
-    BerryR = 400, ChestR = 2200, ChestD = 0.5, GiftW = 0.35,
+    Weapon = "Auto", FlySpeed = 60, WalkSpeed = 16, ESPD = 3000, ESPItems = 100,
+    BerryR = 1200, ChestR = 2200, ChestD = 0.5, GiftW = 0.35,
     ServerTP = false, AntiRubber = true, AntiKick = true, AntiAFK = true,
     Bypass = true, Debug = true, Sea = "Auto", Tracer = true,
-    StopLvl = 0, Rejoin = true
+    StopLvl = 0, Rejoin = true,
+    -- PvP / Kill Aura по игрокам (из референс-скрипта: targetPlayers = true)
+    PvP = true, PvPSkipFriends = true, PvPSkipCup = true, PvPSkipTeam = false, PvPIgnore = "",
+    -- Удары через Modules.Net RE/RegisterAttack + RE/RegisterHit (hitId берётся из своего же M1)
+    NetHit = true,
+    -- Авто-стат
+    StatMode = "Auto", StatAmount = 1
 }
 local S = {
     Farm = false, Air = false, Aura = false, Boss = false, Chest = false,
@@ -149,6 +157,16 @@ for _, n in ipairs(BLOCK_NAMES) do
     BLOCK[n:lower()] = true
 end
 
+-- Remote-события атаки Blox Fruits (ReplicatedStorage.Modules.Net):
+-- RE/RegisterAttack + RE/RegisterHit. RegisterHit принимает (part, {}, nil, hitId),
+-- где hitId — валидный идентификатор из настоящего клиентского вызова (см. хук ниже).
+local function hitEvents()
+    local mods = RS:FindFirstChild("Modules")
+    local n = mods and mods:FindFirstChild("Net")
+    if not n then return nil, nil end
+    return n:FindFirstChild("RE/RegisterAttack"), n:FindFirstChild("RE/RegisterHit")
+end
+
 -- GUARD — единое состояние хука, чтобы перезапуск скрипта не навешивал
 -- бесконечную цепочку __namecall и чтобы тогглы работали на лету.
 local GUARD = getgenv().GOSHA_GUARD
@@ -163,12 +181,19 @@ GUARD.block = BLOCK
 GUARD.kicks = tonumber(GUARD.kicks) or 0
 GUARD.lastBlock = GUARD.lastBlock or "-"
 GUARD.log = log
+GUARD.hitCaptured = GUARD.hitCaptured or false
+local guardAttackEvent, guardHitEvent = hitEvents()
+GUARD.attackEvent = guardAttackEvent
+GUARD.hitEvent = guardHitEvent
 
 local function syncGuard()
     GUARD.enabled = C.Bypass
     GUARD.antiKick = C.AntiKick
     GUARD.player = p
     GUARD.block = BLOCK
+    local ra, rh = hitEvents()
+    if rh then GUARD.hitEvent = rh end
+    if ra then GUARD.attackEvent = ra end
 end
 
 -- Точный список + эвристика по названиям античит-вызовов.
@@ -211,10 +236,11 @@ local function blockedArgs(block, ...)
     return false
 end
 
-local HOOK_VER = 24
+local HOOK_VER = 27
 local function installNamecallGuard()
     -- Если хук уже этой версии — не оборачиваем повторно.
-    -- Хук старой версии (v22/v23) оборачиваем один раз, чтобы применить новый блок-лист.
+    -- Хук старой версии (v22-v26) оборачиваем один раз, чтобы применить новый блок-лист
+    -- и перехват hitId из RegisterHit.
     if getgenv().GOSHA_HOOK_INSTALLED == true and tonumber(getgenv().GOSHA_HOOK_VER) == HOOK_VER then
         return true
     end
@@ -227,7 +253,38 @@ local function installNamecallGuard()
             local G = getgenv().GOSHA_GUARD
             if G then
                 local m = getnamecallmethod()
-                if G.enabled and (m == "InvokeServer" or m == "FireServer") then
+                -- Перехват настоящего hitId из клиентского RegisterHit (как в референсе):
+                -- без валидного 4-го аргумента сервер игнорирует такие удары.
+                if m == "FireServer" and G.hitEvent and self == G.hitEvent then
+                    local fromGame = (checkcaller == nil) or (not checkcaller())
+                    if fromGame then
+                        local a = table.pack(...)
+                        if a[4] ~= nil then
+                            G.lastHitId = a[4]
+                            G.hitCaptured = true
+                        elseif a.n == 1 and type(a[1]) == "string" then
+                            G.lastHitId = a[1]
+                            G.hitCaptured = true
+                        end
+                    end
+                end
+                -- Сами боевые remote'ы (RegisterAttack/RegisterHit) никогда не блокируем:
+                -- в их аргументах бывает hitId, и ложное совпадение убьёт все удары.
+                local isHitRemote = (self == G.hitEvent) or (G.attackEvent ~= nil and self == G.attackEvent)
+                if G.enabled and not isHitRemote and (m == "InvokeServer" or m == "FireServer") then
+                    -- 1) блок по имени remote (например, KickRemote / AntiCheat / BanPlayer)
+                    local rn = nil
+                    pcall(function() rn = self.Name end)
+                    if type(rn) == "string" and isBlockedString(rn, G.block) then
+                        G.kicks = (G.kicks or 0) + 1
+                        G.lastBlock = "remote:" .. rn
+                        local k = G.kicks or 0
+                        if G.log and (k <= 3 or k % 25 == 0) then
+                            G.log("блок remote: " .. rn .. " #" .. tostring(k))
+                        end
+                        return
+                    end
+                    -- 2) блок по аргументам (CommF_/CommE с "Kick"/"Ban"/"Detect" и т.п.)
                     local bad, what = blockedArgs(G.block, ...)
                     if bad then
                         G.kicks = (G.kicks or 0) + 1
@@ -309,6 +366,8 @@ local function Q(a, b, m, q, n, mp, np)
 end
 local DB = {
 [1] = {
+ -- уровни/тиры выровнены по актуальному референс-скрипту (Chief 120, Vice Admiral 130,
+ -- Sky Bandit 150, Dark Master 175 и т.д.); mobPos ниже перезапишется из SPAWNS
  Q(1,9,"Bandit","BanditQuest1",1,CFrame.new(1044,16,1525),CFrame.new(1059,15,1550)),
  Q(10,14,"Monkey","JungleQuest",1,CFrame.new(-1538,37,203),CFrame.new(-1598,35,153)),
  Q(15,29,"Gorilla","JungleQuest",2,CFrame.new(-1230,6,-485),CFrame.new(-1598,35,153)),
@@ -318,22 +377,24 @@ local DB = {
  Q(75,89,"Desert Officer","DesertQuest",2,CFrame.new(1537,7,4596),CFrame.new(894,5,4392)),
  Q(90,99,"Snow Bandit","SnowQuest",1,CFrame.new(1366,87,-1347),CFrame.new(1389,88,-1298)),
  Q(100,119,"Snowman","SnowQuest",2,CFrame.new(1120,115,-1411),CFrame.new(1389,88,-1298)),
- Q(120,149,"Chief Petty Officer","MarineQuest2",1,CFrame.new(-4953,21,4232),CFrame.new(-5035,28,4324)),
+ Q(120,129,"Chief Petty Officer","MarineQuest2",1,CFrame.new(-4953,21,4232),CFrame.new(-5035,28,4324)),
+ Q(130,149,"Vice Admiral","MarineQuest2",2,CFrame.new(-5035,28,4324),CFrame.new(-5035,28,4324)),
  Q(150,174,"Sky Bandit","SkyQuest",1,CFrame.new(-4946,312,4175),CFrame.new(-4841,717,-2623)),
- Q(175,189,"Prisoner","PrisonerQuest",1,CFrame.new(5379,2,413)),
- Q(190,209,"Dangerous Prisoner","PrisonerQuest",2,CFrame.new(5098,2,466)),
- Q(210,249,"Toga Warrior","ColosseumQuest",1,CFrame.new(-1475,8,-2918),CFrame.new(-1576,7,-2983)),
- Q(250,274,"Gladiator","ColosseumQuest",2,CFrame.new(-1415,8,-3150),CFrame.new(-1576,7,-2983)),
- Q(275,299,"Military Soldier","MagmaQuest",1,CFrame.new(-5451,12,8466),CFrame.new(-5316,12,8517)),
- Q(300,324,"Military Spy","MagmaQuest",2,CFrame.new(-5138,12,8519),CFrame.new(-5316,12,8517)),
- Q(325,374,"Fishman Warrior","FishmanQuest",1,CFrame.new(61072,19,1519),CFrame.new(61122,18,1568)),
- Q(375,399,"Fishman Commando","FishmanQuest",2,CFrame.new(61497,19,1526),CFrame.new(61122,18,1568)),
- Q(400,449,"God's Guard","SkyExp1Quest",1,CFrame.new(-4766,845,-1978),CFrame.new(-4721,845,-1954)),
- Q(450,474,"Shanda","SkyExp1Quest",2,CFrame.new(-7863,5545,-380)),
- Q(475,524,"Royal Squad","SkyExp2Quest",1,CFrame.new(-7903,5634,-1467),CFrame.new(-7902,5635,-1411)),
- Q(525,549,"Royal Soldier","SkyExp2Quest",2,CFrame.new(-7679,5584,-1406),CFrame.new(-7902,5635,-1411)),
- Q(550,624,"Galley Pirate","FountainQuest",1,CFrame.new(5267,42,3996),CFrame.new(5254,38,4049)),
- Q(625,699,"Galley Captain","FountainQuest",2,CFrame.new(5573,39,4107),CFrame.new(5254,38,4049))
+ Q(175,189,"Dark Master","SkyQuest",2,CFrame.new(-4841,717,-2623),CFrame.new(-4841,717,-2623)),
+ Q(190,209,"Prisoner","PrisonerQuest",1,CFrame.new(5379,2,413)),
+ Q(210,249,"Dangerous Prisoner","PrisonerQuest",2,CFrame.new(5098,2,466)),
+ Q(250,274,"Toga Warrior","ColosseumQuest",1,CFrame.new(-1475,8,-2918),CFrame.new(-1576,7,-2983)),
+ Q(275,299,"Gladiator","ColosseumQuest",2,CFrame.new(-1415,8,-3150),CFrame.new(-1576,7,-2983)),
+ Q(300,324,"Military Soldier","MagmaQuest",1,CFrame.new(-5451,12,8466),CFrame.new(-5316,12,8517)),
+ Q(325,374,"Military Spy","MagmaQuest",2,CFrame.new(-5138,12,8519),CFrame.new(-5316,12,8517)),
+ Q(375,399,"Fishman Warrior","FishmanQuest",1,CFrame.new(61072,19,1519),CFrame.new(61122,18,1568)),
+ Q(400,449,"Fishman Commando","FishmanQuest",2,CFrame.new(61497,19,1526),CFrame.new(61122,18,1568)),
+ Q(450,474,"God's Guard","SkyExp1Quest",1,CFrame.new(-4766,845,-1978),CFrame.new(-4721,845,-1954)),
+ Q(475,524,"Shanda","SkyExp1Quest",2,CFrame.new(-7863,5545,-380)),
+ Q(525,549,"Royal Squad","SkyExp2Quest",1,CFrame.new(-7903,5634,-1467),CFrame.new(-7902,5635,-1411)),
+ Q(550,624,"Royal Soldier","SkyExp2Quest",2,CFrame.new(-7679,5584,-1406),CFrame.new(-7902,5635,-1411)),
+ Q(625,649,"Galley Pirate","FountainQuest",1,CFrame.new(5267,42,3996),CFrame.new(5254,38,4049)),
+ Q(650,699,"Galley Captain","FountainQuest",2,CFrame.new(5573,39,4107),CFrame.new(5254,38,4049))
 },
 [2] = {
  Q(700,724,"Raider","Area1Quest",1,CFrame.new(-472,73,1824),CFrame.new(-424,73,1836)),
@@ -360,40 +421,176 @@ local DB = {
  Q(1450,1499,"Water Fighter","ForgottenQuest",2,CFrame.new(-2864,236,-10186))
 },
 [3] = {
- Q(1500,1524,"Pirate Millionaire","PiratePortQuest",1,CFrame.new(-241,44,5632)),
- Q(1525,1574,"Pistol Billionaire","PiratePortQuest",2,CFrame.new(-444,44,5595)),
- Q(1575,1599,"Dragon Crew Warrior","AmazonQuest",1,CFrame.new(5766,52,-1159)),
- Q(1600,1624,"Dragon Crew Archer","AmazonQuest",2,CFrame.new(6076,52,-1035)),
- Q(1625,1649,"Female Islander","AmazonQuest2",1,CFrame.new(5401,602,706)),
- Q(1650,1699,"Giant Islander","AmazonQuest2",2,CFrame.new(5691,602,785)),
- Q(1700,1724,"Marine Commodore","MarineTreeIsland",1,CFrame.new(2119,29,-6784)),
- Q(1725,1774,"Marine Rear Admiral","MarineTreeIsland",2,CFrame.new(2365,29,-6663)),
- Q(1775,1799,"Mythological Pirate","DeepForestIsland",1,CFrame.new(-13303,332,-7570)),
- Q(1800,1824,"Jungle Pirate","DeepForestIsland2",1,CFrame.new(-12620,390,-9840)),
- Q(1825,1849,"Musketeer Pirate","DeepForestIsland3",1,CFrame.new(-13450,332,-7580)),
- Q(1850,1899,"Reborn Skeleton","HauntedQuest1",1,CFrame.new(-9426,142,5510)),
- Q(1900,1924,"Living Zombie","HauntedQuest1",2,CFrame.new(-9606,142,5584)),
- Q(1925,1974,"Demonic Soul","HauntedQuest2",1,CFrame.new(-9457,172,6020)),
- Q(1975,1999,"Posessed Mummy","HauntedQuest2",2,CFrame.new(-9613,172,6136)),
- Q(2000,2024,"Peanut Scout","IceCreamLandQuest",1,CFrame.new(-659,38,-12412)),
- Q(2025,2049,"Peanut President","IceCreamLandQuest",2,CFrame.new(-865,38,-12532)),
- Q(2050,2074,"Ice Cream Chef","IceCreamLandQuest2",1,CFrame.new(-762,66,-10906)),
- Q(2075,2099,"Ice Cream Commander","IceCreamLandQuest2",2,CFrame.new(-978,66,-11028)),
- Q(2100,2124,"Cookie Crafter","CakeQuest1",1,CFrame.new(-1968,38,-11975)),
- Q(2125,2149,"Cake Guard","CakeQuest1",2,CFrame.new(-2132,38,-12089)),
- Q(2150,2199,"Baking Staff","CakeQuest2",1,CFrame.new(-1871,38,-12785)),
- Q(2200,2224,"Head Baker","CakeQuest2",2,CFrame.new(-2038,38,-12905)),
- Q(2225,2249,"Cocoa Warrior","ChocQuest1",1,CFrame.new(286,23,-12141)),
- Q(2250,2274,"Chocolate Bar Battler","ChocQuest1",2,CFrame.new(120,23,-12258)),
- Q(2275,2299,"Sweet Thief","ChocQuest2",1,CFrame.new(205,23,-12718)),
- Q(2300,2324,"Candy Rebel","ChocQuest2",2,CFrame.new(40,23,-12837)),
- Q(2325,2349,"Candy Pirate","CandyQuest1",1,CFrame.new(-1093,14,-14389)),
- Q(2350,2374,"Snow Demon","CandyQuest1",2,CFrame.new(-1260,14,-14508)),
- Q(2375,2399,"Isle Outlaw","TikiQuest1",1,CFrame.new(-16490,56,995)),
- Q(2400,2424,"Island Boy","TikiQuest1",2,CFrame.new(-16655,56,1114)),
- Q(2425,2449,"Sun-kissed Warrior","TikiQuest2",1,CFrame.new(-16483,56,-117)),
- Q(2450,9999,"Isle Champion","TikiQuest2",2,CFrame.new(-16650,56,-236))
+ -- актуальная цепочка 3-го моря из референс-скрипта (1500-2700, включая TikiQuest3/Submerged)
+ Q(1500,1524,"Pirate Millionaire","PiratePortQuest",1,CFrame.new(-233,57,5758)),
+ Q(1525,1574,"Pistol Billionaire","PiratePortQuest",2,CFrame.new(-55,84,5948)),
+ Q(1575,1699,"Dragon Crew Warrior","DragonCrewQuest",1,CFrame.new(7218,57,-681)),
+ Q(1700,1724,"Marine Commodore","VenomCrewQuest",4,CFrame.new(2577,76,-7740)),
+ Q(1725,1774,"Marine Rear Admiral","VenomCrewQuest",5,CFrame.new(3920,146,-7175)),
+ Q(1775,1799,"Fishman Raider","VenomCrewQuest",7,CFrame.new(-10223,333,-8483)),
+ Q(1800,1824,"Fishman Captain","VenomCrewQuest",8,CFrame.new(-10737,332,-8808)),
+ Q(1825,1849,"Forest Pirate","VenomCrewQuest",9,CFrame.new(-13106,332,-7706)),
+ Q(1850,1899,"Mythological Pirate","VenomCrewQuest",10,CFrame.new(-13221,519,-6689)),
+ Q(1900,1924,"Jungle Pirate","VenomCrewQuest",12,CFrame.new(-12321,331,-10669)),
+ Q(1925,1974,"Musketeer Pirate","VenomCrewQuest",13,CFrame.new(-13556,391,-9736)),
+ Q(1975,1999,"Reborn Skeleton","HauntedQuest1",1,CFrame.new(-8710,141,6113)),
+ Q(2000,2049,"Living Zombie","HauntedQuest1",2,CFrame.new(-10171,141,6160)),
+ Q(2050,2074,"Posessed Mummy","HauntedQuest2",2,CFrame.new(-9400,12,6119)),
+ Q(2075,2099,"Peanut Scout","NutsIslandQuest",1,CFrame.new(-1924,37,-10200)),
+ Q(2100,2124,"Peanut President","NutsIslandQuest",2,CFrame.new(-1993,37,-10683)),
+ Q(2125,2149,"Ice Cream Chef","IceCreamIslandQuest",1,CFrame.new(-502,65,-10874)),
+ Q(2150,2249,"Ice Cream Commander","IceCreamIslandQuest",2,CFrame.new(-367,65,-11094)),
+ Q(2250,2274,"Baking Staff","CakeQuest2",1,CFrame.new(-1774,35,-12851)),
+ Q(2275,2299,"Head Baker","CakeQuest2",2,CFrame.new(-2389,51,-13018)),
+ Q(2300,2324,"Cocoa Warrior","ChocQuest1",1,CFrame.new(-129,26,-12250)),
+ Q(2325,2349,"Chocolate Bar Battler","ChocQuest1",2,CFrame.new(599,26,-12395)),
+ Q(2350,2374,"Sweet Thief","ChocQuest2",1,CFrame.new(-78,26,-12766)),
+ Q(2375,2399,"Candy Rebel","ChocQuest2",2,CFrame.new(167,26,-13035)),
+ Q(2400,2424,"Candy Pirate","CandyQuest1",1,CFrame.new(-1227,36,-14778)),
+ Q(2425,2449,"Snow Demon","CandyQuest1",2,CFrame.new(-936,14,-14553)),
+ Q(2450,2474,"Isle Outlaw","TikiQuest1",1,CFrame.new(-16352,24,-283)),
+ Q(2475,2499,"Island Boy","TikiQuest1",2,CFrame.new(-16736,22,-132)),
+ Q(2500,2524,"Sun-kissed Warrior","TikiQuest2",1,CFrame.new(-16414,57,1054)),
+ Q(2525,2549,"Isle Champion","TikiQuest2",2,CFrame.new(-16736,23,1111)),
+ Q(2550,2574,"Serpent Hunter","TikiQuest3",1,CFrame.new(-16536,107,1347)),
+ Q(2575,2599,"Skull Slayer","TikiQuest3",2,CFrame.new(-16829,193,1753)),
+ Q(2600,2624,"Reef Bandit","SubmergedQuest1",1,CFrame.new(10900,-2145,9279)),
+ Q(2625,2649,"Coral Pirate","SubmergedQuest1",2,CFrame.new(10704,-2087,9255)),
+ Q(2650,2674,"Sea Chanter","SubmergedQuest2",1,CFrame.new(10680,-2057,9934)),
+ Q(2675,2699,"Ocean Prophet","SubmergedQuest2",2,CFrame.new(11130,-2008,10052)),
+ Q(2700,9999,"Grand Devotee","SubmergedQuest3",2,CFrame.new(9559,-1994,9799))
 }}
+
+-- Точные точки спавна мобов из референс-скрипта: заменяют старые приблизительные mobPos,
+-- чтобы TP к мобам уровня приземлялся прямо в зону фарма.
+local SPAWNS = {
+    ["Monkey"] = Vector3.new(-1866.3, 29.9, 21.6),
+    ["Gorilla"] = Vector3.new(-1266.6, 14.5, -462.0),
+    ["Pirate"] = Vector3.new(-981.0, 30.4, 3966.8),
+    ["Brute"] = Vector3.new(-1085.9, 28.1, 4342.7),
+    ["Desert Bandit"] = Vector3.new(999.9, 7.6, 4490.3),
+    ["Desert Officer"] = Vector3.new(1523.8, 15.3, 4095.4),
+    ["Snow Bandit"] = Vector3.new(1519.5, 78.0, -1510.9),
+    ["Snowman"] = Vector3.new(1121.5, 98.2, -1669.0),
+    ["Chief Petty Officer"] = Vector3.new(-4763.7, 13.4, 4288.8),
+    ["Vice Admiral"] = Vector3.new(-4763.7, 13.4, 4288.8),
+    ["Sky Bandit"] = Vector3.new(-4973.7, 280.7, -1119.4),
+    ["Dark Master"] = Vector3.new(-5283.2, 505.1, -221.0),
+    ["Prisoner"] = Vector3.new(5278.6, 7.1, 391.6),
+    ["Dangerous Prisoner"] = Vector3.new(5058.3, 9.1, 900.9),
+    ["Toga Warrior"] = Vector3.new(-1973.1, 9.0, -2744.9),
+    ["Gladiator"] = Vector3.new(-1161.9, 11.6, -3097.2),
+    ["Military Soldier"] = Vector3.new(-5623.8, 17.0, 8314.1),
+    ["Military Spy"] = Vector3.new(-5952.5, 76.9, 8742.4),
+    ["Fishman Warrior"] = Vector3.new(60736.8, 23.8, 1396.3),
+    ["Fishman Commando"] = Vector3.new(61808.1, 24.6, 1328.6),
+    ["God's Guard"] = Vector3.new(-4082.9, 1087.3, -414.1),
+    ["Shanda"] = Vector3.new(-6040.2, 5468.0, 1734.2),
+    ["Royal Squad"] = Vector3.new(-6706.9, 5551.4, 1155.4),
+    ["Royal Soldier"] = Vector3.new(-7138.5, 5541.1, 1050.8),
+    ["Galley Pirate"] = Vector3.new(5430.4, 78.0, 3953.6),
+    ["Galley Captain"] = Vector3.new(5409.5, 77.7, 4687.0),
+    ["Raider"] = Vector3.new(-612.4, 40.0, 2557.4),
+    ["Mercenary"] = Vector3.new(-1135.9, 72.9, 1248.3),
+    ["Swan Pirate"] = Vector3.new(1067.0, 72.8, 1080.9),
+    ["Factory Staff"] = Vector3.new(386.1, 72.8, 91.8),
+    ["Marine Lieutenant"] = Vector3.new(-2583.9, 71.0, -3039.6),
+    ["Marine Captain"] = Vector3.new(-2103.9, 73.0, -3259.3),
+    ["Zombie"] = Vector3.new(-5615.0, 49.3, -938.5),
+    ["Vampire"] = Vector3.new(-6132.4, 9.0, -1466.2),
+    ["Snow Trooper"] = Vector3.new(484.3, 400.8, -5472.4),
+    ["Winter Warrior"] = Vector3.new(1226.3, 428.8, -5216.0),
+    ["Lab Subordinate"] = Vector3.new(-5998.3, 90.0, -4386.5),
+    ["Horned Warrior"] = Vector3.new(-6540.0, 29.2, -5718.0),
+    ["Magma Ninja"] = Vector3.new(-5711.4, 47.4, -5658.5),
+    ["Lava Pirate"] = Vector3.new(-5111.3, 32.2, -5115.9),
+    ["Ship Deckhand"] = Vector3.new(1157.3, 125.6, 32930.1),
+    ["Ship Engineer"] = Vector3.new(834.8, 43.7, 32720.9),
+    ["Ship Steward"] = Vector3.new(801.4, 125.8, 33505.2),
+    ["Ship Officer"] = Vector3.new(694.5, 179.9, 33112.6),
+    ["Arctic Warrior"] = Vector3.new(6271.3, 27.6, -6151.5),
+    ["Snow Lurker"] = Vector3.new(5524.2, 27.6, -6583.8),
+    ["Sea Soldier"] = Vector3.new(-2550.9, 28.5, -9840.0),
+    ["Water Fighter"] = Vector3.new(-3331.7, 239.1, -10553.4),
+    ["Pirate Millionaire"] = Vector3.new(-232.9, 57.0, 5757.8),
+    ["Pistol Billionaire"] = Vector3.new(-54.8, 83.8, 5947.8),
+    ["Dragon Crew Warrior"] = Vector3.new(7217.8, 56.6, -680.8),
+    ["Marine Commodore"] = Vector3.new(2577.3, 75.6, -7739.9),
+    ["Marine Rear Admiral"] = Vector3.new(3920.1, 146.2, -7175.2),
+    ["Fishman Raider"] = Vector3.new(-10223.1, 332.6, -8482.5),
+    ["Fishman Captain"] = Vector3.new(-10736.7, 331.8, -8807.6),
+    ["Forest Pirate"] = Vector3.new(-13105.5, 332.2, -7705.8),
+    ["Mythological Pirate"] = Vector3.new(-13221.0, 519.1, -6689.0),
+    ["Jungle Pirate"] = Vector3.new(-12321.3, 331.4, -10669.3),
+    ["Musketeer Pirate"] = Vector3.new(-13556.1, 391.4, -9735.9),
+    ["Reborn Skeleton"] = Vector3.new(-8710.1, 141.0, 6112.9),
+    ["Living Zombie"] = Vector3.new(-10170.9, 141.2, 6159.6),
+    ["Posessed Mummy"] = Vector3.new(-9399.6, 12.2, 6118.8),
+    ["Peanut Scout"] = Vector3.new(-1924.0, 37.3, -10199.7),
+    ["Peanut President"] = Vector3.new(-1993.4, 37.2, -10682.9),
+    ["Ice Cream Chef"] = Vector3.new(-502.4, 64.6, -10873.8),
+    ["Ice Cream Commander"] = Vector3.new(-366.8, 64.7, -11094.4),
+    ["Baking Staff"] = Vector3.new(-1774.1, 34.7, -12850.5),
+    ["Head Baker"] = Vector3.new(-2389.2, 51.0, -13018.3),
+    ["Cocoa Warrior"] = Vector3.new(-128.7, 26.2, -12249.8),
+    ["Chocolate Bar Battler"] = Vector3.new(598.8, 25.6, -12395.1),
+    ["Sweet Thief"] = Vector3.new(-77.6, 25.6, -12765.6),
+    ["Candy Rebel"] = Vector3.new(166.8, 25.6, -13035.3),
+    ["Candy Pirate"] = Vector3.new(-1226.8, 36.3, -14777.6),
+    ["Snow Demon"] = Vector3.new(-936.2, 14.0, -14552.5),
+    ["Isle Outlaw"] = Vector3.new(-16351.8, 23.5, -282.5),
+    ["Island Boy"] = Vector3.new(-16736.2, 22.2, -131.7),
+    ["Sun-kissed Warrior"] = Vector3.new(-16413.5, 56.7, 1054.4),
+    ["Isle Champion"] = Vector3.new(-16735.7, 23.3, 1110.6),
+    ["Serpent Hunter"] = Vector3.new(-16536.0, 106.9, 1347.1),
+    ["Skull Slayer"] = Vector3.new(-16829.4, 193.2, 1753.4),
+    ["Reef Bandit"] = Vector3.new(10899.9, -2145.2, 9279.3),
+    ["Coral Pirate"] = Vector3.new(10703.7, -2087.3, 9255.4),
+    ["Sea Chanter"] = Vector3.new(10680.1, -2056.7, 9933.9),
+    ["Ocean Prophet"] = Vector3.new(11129.8, -2007.8, 10051.5),
+    ["Grand Devotee"] = Vector3.new(9559.2, -1994.4, 9798.7),
+}
+for s = 1, 3 do
+    for _, e in ipairs(DB[s]) do
+        local sp = SPAWNS[e.mob]
+        if sp then
+            local old = e.mobPos
+            e.mobPos = CFrame.new(sp)
+            if e.npcPos == old then e.npcPos = e.mobPos end
+        end
+    end
+end
+
+-- Точки спавна боссов по морям (из референса): Auto Boss идёт к точке, если босс ещё
+-- не появился в workspace.Enemies (респавн/другая зона).
+local BOSS_SPAWNS = {
+ [1] = {
+  {"Chef", Vector3.new(-1120.5, 54.7, 4121.2)},
+  {"Yeti", Vector3.new(1181.7, 104.0, -1616.9)},
+  {"Mob Boss", Vector3.new(-2880.7, 6.7, 5430.9)},
+  {"Saber Expert", Vector3.new(-1527.2, 34.1, -33.2)},
+  {"Warden", Vector3.new(5623.2, 1.4, 733.8)},
+  {"Magma General", Vector3.new(-5625.7, 55.4, 8623.0)},
+  {"Fishman Lord", Vector3.new(61352.9, 67.2, 1029.1)},
+  {"Sky Warlord", Vector3.new(-6271.6, 5472.8, 1887.8)},
+  {"Cyborg", Vector3.new(6252.4, 9.3, 4941.4)},
+  {"Ice Admiral", Vector3.new(1212.4, 20.4, -1429.6)},
+ },
+ [2] = {
+  {"Diamond", Vector3.new(-1711.4, 206.0, -97.1)},
+  {"Jeremy", Vector3.new(2338.0, 451.4, 700.1)},
+  {"Smoke Admiral", Vector3.new(-4857.4, 233.7, -5583.2)},
+  {"Awakened Ice Admiral", Vector3.new(6551.8, 325.3, -6989.9)},
+  {"rip_indra", Vector3.new(-26952.3, 21.5, 329.4)},
+ },
+ [3] = {
+  {"Kilo Admiral", Vector3.new(2998.3, 508.8, -7344.3)},
+  {"Captain Elephant", Vector3.new(-13365.5, 321.2, -8485.0)},
+  {"Longma", Vector3.new(-10156.2, 337.8, -9445.9)},
+  {"Cake Queen", Vector3.new(-678.5, 381.9, -11114.3)},
+  {"Cake Prince", Vector3.new(-2089.9, 4536.9, -14800.0)},
+ },
+}
 
 local function entry()
     local d = DB[sea()] or DB[1]
@@ -408,15 +605,21 @@ local BOSS = {
     "Gorilla King","Bobby","Yeti","Smoke Admiral","Axe Hand","Warden",
     "Magma Admiral","Fishman Lord","Diamond","Jeremy","Fajita","Cursed Captain",
     "Greybeard","Sea King","Cake Prince","Don Swan","Kitsune","Dough King",
-    "Rip Indra","Order","Longma","Soul Reaper"
+    "Rip Indra","Order","Longma","Soul Reaper",
+    -- из референс-скрипта (спавны боссов v2):
+    "Chef","Mob Boss","Saber Expert","Magma General","Sky Warlord","Cyborg",
+    "Ice Admiral","rip_indra","Awakened Ice Admiral","Kilo Admiral",
+    "Captain Elephant","Cake Queen"
 }
-local BOSS_SET = {}
-for _, b in ipairs(BOSS) do BOSS_SET[b] = true end
-local function isBoss(n) return BOSS_SET[n] == true end
-
 local function normName(s)
     return (tostring(s):lower():gsub("[^%w]", ""))
 end
+local BOSS_SET, BOSS_LOW = {}, {}
+for _, b in ipairs(BOSS) do
+    BOSS_SET[b] = true
+    BOSS_LOW[normName(b)] = true
+end
+local function isBoss(n) return BOSS_SET[n] == true or BOSS_LOW[normName(n)] == true end
 
 local function matchName(n, t)
     local a, b = normName(n), normName(t)
@@ -466,6 +669,68 @@ local function validMob(m)
     local h = m:FindFirstChildOfClass("Humanoid")
     if not h or h.Health <= 0 then return false end
     return (m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("HumanoidRootPart", true)) ~= nil
+end
+
+-- ===== ЦЕЛИ-ИГРОКИ (PvP в Kill Aura) =====
+-- Правила из референс-скрипта: не бить себя, друзей (IsFriendsWith), игроков с Cup
+-- (перемирие), свой тим и игнор-лист. IsFriendsWith — yielding, поэтому кэшируем.
+local friendCache = {}
+local function nameInList(name, list)
+    if not list or list == "" then return false end
+    local low = tostring(name):lower()
+    for s in string.gmatch(list, "[^,]+") do
+        local t = s:gsub("^%s*(.-)%s*$", "%1"):lower()
+        if t ~= "" and low:find(t, 1, true) then return true end
+    end
+    return false
+end
+
+local function isFriendCached(pl)
+    local uid = pl.UserId
+    local now = tick()
+    local ent = friendCache[uid]
+    if ent and now - ent.t < 120 then return ent.v end
+    local ok, res = pcall(function() return p:IsFriendsWith(uid) end)
+    local v = (ok and res == true) or false
+    friendCache[uid] = { t = now, v = v }
+    return v
+end
+
+local function holdingCup(ch)
+    for _, t in ipairs(ch:GetChildren()) do
+        if t:IsA("Tool") and t.Name == "Cup" then return true end
+    end
+    return false
+end
+
+local function validPlayer(pl)
+    if not pl or pl == p or not pl.Parent then return false end
+    if nameInList(pl.Name, C.PvPIgnore) then return false end
+    local ch = pl.Character
+    if not ch then return false end
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    local r = ch:FindFirstChild("HumanoidRootPart")
+    if not (r and r:IsA("BasePart") and r.Parent) then return false end
+    if C.PvPSkipTeam and p.Team and pl.Team and p.Team == pl.Team then return false end
+    if C.PvPSkipCup and holdingCup(ch) then return false end
+    if C.PvPSkipFriends and isFriendCached(pl) then return false end
+    return true
+end
+
+-- Универсальная проверка цели (моб или игрок) для combat/move/magnet.
+local function validTarget(t)
+    if not t or not t.r or not t.r.Parent then return false end
+    if t.isPlayer then
+        return t.player ~= nil and validPlayer(t.player)
+    end
+    return t.m ~= nil and validMob(t.m)
+end
+
+local function targetName(t)
+    if not t then return "нет" end
+    if t.isPlayer then return t.player and t.player.Name or "?" end
+    return t.m and t.m.Name or "?"
 end
 
 -- ===== КЭШ СКАНОВ =====
@@ -620,58 +885,308 @@ local BERRY_NAMES = {
     "Green Toad Berry","White Cloud Berry","Blue Icicle Berry","Purple Jelly Berry",
     "Pink Pig Berry","Orange Berry","Yellow Star Berry","Red Cherry Berry"
 }
+-- Ароматы на случай, если объект в мире назван без слова Berry:
+-- "Green Toad", "White Cloud", "Blue Icicle" и т.п.
+local BERRY_FLAVORS = {
+    "greentoad","whitecloud","blueicicle","purplejelly","pinkpig","yellowstar","redcherry"
+}
 local BERRY_NORM = {}
 for _, b in ipairs(BERRY_NAMES) do BERRY_NORM[normName(b)] = true end
-local BERRY_BAD = {
-    "bush","tree","leaf","leaves","plant","seed","icon","decal","sign","shop","npc",
-    "quest","basket","crate","stall","bag","label","spawn","glow","effect","particle","island","berrybeard"
+-- Слова, из-за которых сам объект точно не является ягодой (спавнеры, UI, магазины).
+local BERRY_HARD_BAD_OWN = {
+    "spawner","spawn","icon","decal","sign","shop","npc","quest","basket","stall",
+    "label","gui","effect","particle","seed","billboard","prompt","text","glow",
+    "light","sound","folder"
 }
--- Для родителей ягод нельзя резать природные названия (дерево/куст/остров):
--- ягоды часто лежат именно внутри таких моделей.
-local BERRY_BAD_ANCESTOR = {
-    "seed","icon","decal","sign","shop","npc","quest","basket","stall","bag",
-    "label","spawn","gui","effect","particle","berrybeard"
+-- Родители с этими словами — не место для ягоды (кроме случая, когда ягода названа
+-- точно: "Green Toad Berry" и т.п. — её не выкидываем из-за странного родителя).
+local BERRY_HARD_BAD_ANC = {
+    "seed","icon","decal","shop","stall","basket","quest","npc","gui","billboard",
+    "berrybeard","effect","particle","island","sign"
 }
-local function isBerryName(name)
-    local low = tostring(name):lower()
-    if not low:find("berry", 1, true) then return false end
-    if hasAny(low, BERRY_BAD) then return false end
+-- "Мягкие" растительные/контейнерные слова: куст/дерево/грядка с ягодами.
+-- Сами по себе они не запрещены: ягоду ищем внутри, а контейнер — запасной вариант.
+local BERRY_DECOR = {
+    "bush","bushes","tree","trees","plant","plants","leaf","leaves","trunk","branch",
+    "branches","stem","wood","soil","dirt","grass","flower","flowers","bark","root",
+    "roots","island","garden","patch","farm","field","forest","cluster","group","zone",
+    "area","container","spawner","spawn","spawns","folder","base","pad"
+}
+-- Слова-контейнеры: если предок с "berry" и одним из этих слов (BerryBush,
+-- GreenToadBerryTree, Berries, BerrySpawns и т.п.) — его детей проверяем как ягоды.
+local BERRY_CONT_WORDS = {
+    "bush","bushes","tree","trees","plant","plants","garden","patch","farm","field",
+    "forest","cluster","group","zone","area","container","folder","spawn","spawns","spawner"
+}
+local BERRY_JUNK_CHILD = {
+    "leaf","leaves","trunk","branch","branches","stem","wood","soil","dirt","grass",
+    "flower","flowers","bark","root","roots","shadow","light","glow","effect","particle",
+    "prompt","billboard","label","text","sound","decal"
+}
+local BERRY_GENERIC_NAMES = {
+    part = true, model = true, berry = true, berries = true, handle = true,
+    hitbox = true, fruit = true, main = true, mesh = true, object = true,
+    node = true, prompt = true, click = true, collect = true, pick = true
+}
+
+local function berrySpecific(name)
     local n = normName(name)
-    if BERRY_NORM[n] then return true end
-    for key in pairs(BERRY_NORM) do
-        if n:find(key, 1, true) then return true end
+    if n == "" then return false end
+    if BERRY_NORM[n] or n == "orange" then return true end
+    for _, f in ipairs(BERRY_FLAVORS) do
+        if n:find(f, 1, true) then return true end
     end
-    return #n >= 5 and #n <= 40
+    return false
 end
-local function scanBerries()
-    local o, seen = {}, {}
-    local function badAncestor(v)
-        local par = v.Parent
-        for _ = 1, 4 do
-            if not par or par == workspace then break end
-            local n = par.Name:lower()
-            if n ~= "berries" and n ~= "berry" and n ~= "fruits" and hasAny(n, BERRY_BAD_ANCESTOR) then return true end
-            par = par.Parent
-        end
-        return false
+
+local function berryFlavor(name)
+    local n = normName(name)
+    if n == "" then return nil end
+    if BERRY_NORM[n] then return n end
+    for key in pairs(BERRY_NORM) do
+        if n:find(key, 1, true) then return key end
     end
+    for _, f in ipairs(BERRY_FLAVORS) do
+        if n:find(f, 1, true) then return f end
+    end
+    if n == "orange" then return "orange" end
+    if n:find("berry", 1, true) then return n end
+    return nil
+end
+
+local function berryContainerName(name)
+    local n = normName(name)
+    if n == "" or n == "berrybeard" then return false end
+    if n == "berry" or n == "berries" then return true end
+    if not n:find("berry", 1, true) then return false end
+    for _, w in ipairs(BERRY_CONT_WORDS) do
+        if n:find(w, 1, true) then return true end
+    end
+    return false
+end
+
+local function berryBadAncestor(v)
+    local par = v.Parent
+    for _ = 1, 6 do
+        if not par or par == workspace then break end
+        local low = tostring(par.Name):lower()
+        if hasAny(low, BERRY_HARD_BAD_ANC) then return true end
+        par = par.Parent
+    end
+    return false
+end
+
+local function insideBerryAncestor(v)
+    local par = v.Parent
+    for _ = 1, 6 do
+        if not par or par == workspace then break end
+        if berryContainerName(par.Name) then return true end
+        par = par.Parent
+    end
+    return false
+end
+
+local function depthOf(v)
+    local d, par = 0, v.Parent
+    while par and par ~= workspace and d < 12 do d = d + 1; par = par.Parent end
+    return d
+end
+
+local function berryIsObj(v)
+    return v:IsA("Model") or v:IsA("BasePart") or v:IsA("Tool")
+end
+
+local function berryPromptMatches(v)
+    local txt = tostring(v.Name or "")
+    pcall(function()
+        txt = txt .. " " .. tostring(v.ObjectText or "") .. " " .. tostring(v.ActionText or "")
+    end)
+    local low = txt:lower()
+    local n = normName(txt)
+    if low:find("berry", 1, true) or hasAny(n, BERRY_FLAVORS) or n:find("orange", 1, true) then
+        return true
+    end
+    local par = v.Parent
+    for _ = 1, 4 do
+        if not par or par == workspace then break end
+        if berryFlavor(par.Name) ~= nil or berryContainerName(par.Name) then return true end
+        par = par.Parent
+    end
+    return false
+end
+
+local function berryPickPart(v)
+    if not v then return nil end
+    if v:IsA("BasePart") then return v end
+    local ok, desc = pcall(function() return v:GetDescendants() end)
+    if ok and desc then
+        for _, d in ipairs(desc) do
+            if d:IsA("BasePart") then
+                local hasPr, hasCd = false, false
+                pcall(function()
+                    hasPr = d:FindFirstChildWhichIsA("ProximityPrompt", false) ~= nil
+                    hasCd = d:FindFirstChildWhichIsA("ClickDetector", false) ~= nil
+                end)
+                if hasPr or hasCd then return d end
+            end
+        end
+    end
+    return pickPart(v, { "Berry", "Fruit", "Handle", "Hitbox", "Main", "Mesh" })
+end
+
+local function berryDisplayName(v)
+    local name = tostring(v.Name)
+    local n = normName(name)
+    local containerFallback = nil
+    if n ~= "" and not BERRY_GENERIC_NAMES[n] and not tonumber(name) then
+        if not berryContainerName(name) then return name end
+        containerFallback = name
+    end
+    local par = v.Parent
+    for _ = 1, 6 do
+        if not par or par == workspace then break end
+        local pn = normName(par.Name)
+        if pn ~= "" and not BERRY_GENERIC_NAMES[pn] and not tonumber(par.Name) then
+            if not berryContainerName(par.Name) then return par.Name end
+            containerFallback = containerFallback or par.Name
+        end
+        par = par.Parent
+    end
+    if containerFallback then return containerFallback end
+    local f = berryFlavor(name)
+    if f and f ~= "berry" and f ~= "berries" then
+        if BERRY_NORM[f] then return f end
+    end
+    return "Berry"
+end
+
+local berryDiag = { raw = 0, rawSample = {}, accepted = 0 }
+
+local function scanBerries()
+    -- 1) Собираем объекты и все ProximityPrompt, в тексте/родителях которых есть ягода.
+    local objs, promptMap = {}, {}
+    local raw, rawSample, rawSeen = 0, {}, {}
+    local myCh = p.Character
     for _, v in ipairs(workspace:GetDescendants()) do
-        local chr = p.Character
-        if (v:IsA("Model") or v:IsA("BasePart")) and not (chr and v:IsDescendantOf(chr)) then
-            local low = v.Name:lower()
-            if low:find("berry", 1, true) and isBerryName(v.Name) then
-                local par = v.Parent
-                local specific = BERRY_NORM[normName(v.Name)] == true
-                if not (par and seen[par]) and (specific or not badAncestor(v)) then
-                    local pt = pickPart(v, { "Handle", "Berry", "Fruit", "Hitbox" })
-                    if pt then
-                        seen[v] = true
-                        o[#o + 1] = { obj = v, part = pt, name = v.Name }
+        if v:IsA("ProximityPrompt") then
+            if not (myCh and v:IsDescendantOf(myCh)) then
+                local okP, match = pcall(berryPromptMatches, v)
+                if okP and match then
+                    local node = v.Parent
+                    for _ = 1, 3 do
+                        if not node or node == workspace then break end
+                        if berryIsObj(node) then promptMap[node] = true end
+                        node = node.Parent
+                    end
+                end
+            end
+        elseif berryIsObj(v) then
+            if not (myCh and v:IsDescendantOf(myCh)) then
+                objs[#objs + 1] = v
+                local nm = tostring(v.Name)
+                if nm ~= "" and (nm:lower():find("berry", 1, true) or berryFlavor(nm) ~= nil) then
+                    raw = raw + 1
+                    if #rawSample < 8 and not rawSeen[nm] then
+                        rawSeen[nm] = true
+                        rawSample[#rawSample + 1] = nm
                     end
                 end
             end
         end
     end
+
+    -- 2) Кандидаты и их приоритет:
+    --    1 — точный аромат ("Green Toad Berry"/"Green Toad") не внутри куста;
+    --    2 — объект с ProximityPrompt/ClickDetector (даже если имя нестандартное);
+    --    3 — ягода/часть внутри контейнера с "berry" (BerryBush, Berries, ...);
+    --    4 — сам куст/дерево/контейнер (запасной вариант, если внутри ничего не нашли).
+    local cand = {}
+    for _, v in ipairs(objs) do
+        local low = tostring(v.Name):lower()
+        if low ~= "" and not hasAny(low, BERRY_HARD_BAD_OWN) then
+            local promptHit = promptMap[v] == true
+            local flav = berryFlavor(v.Name)
+            local inside = insideBerryAncestor(v)
+            if promptHit or flav ~= nil or inside then
+                local specific = berrySpecific(v.Name)
+                local hardAnc = berryBadAncestor(v)
+                if promptHit or not hardAnc or specific then
+                    local container = berryContainerName(v.Name)
+                    local decor = container or hasAny(low, BERRY_DECOR)
+                    local hasInteract = promptHit
+                    if not hasInteract and (flav ~= nil or inside) then
+                        local okI, hit = pcall(function()
+                            return v:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+                                or v:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+                        end)
+                        hasInteract = okI and hit == true
+                    end
+                    local tier = nil
+                    if promptHit then tier = 2 end
+                    if specific and not decor then
+                        tier = 1
+                    elseif flav ~= nil then
+                        if decor then
+                            tier = tier or 4
+                        else
+                            tier = tier or 3
+                        end
+                    elseif inside then
+                        if not hasAny(low, BERRY_JUNK_CHILD) then
+                            if decor then
+                                tier = tier or 4
+                            else
+                                tier = tier or (hasInteract and 2 or 3)
+                            end
+                        end
+                    end
+                    if tier and not hasAny(low, BERRY_JUNK_CHILD) then
+                        cand[#cand + 1] = { v = v, depth = depthOf(v), tier = tier }
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3) Отбор без дублей: конкретная ягода важнее куста/контейнера,
+    --    родитель важнее своей части, если это один и тот же объект.
+    table.sort(cand, function(a, b)
+        if a.tier ~= b.tier then return a.tier < b.tier end
+        if a.depth ~= b.depth then return a.depth < b.depth end
+        return #tostring(a.v.Name) > #tostring(b.v.Name)
+    end)
+    local o, final = {}, {}
+    for _, c in ipairs(cand) do
+        local v = c.v
+        if v.Parent and not final[v] then
+            local skip = false
+            local par = v.Parent
+            for _ = 1, 8 do
+                if not par or par == workspace then break end
+                if final[par] then skip = true break end
+                par = par.Parent
+            end
+            if not skip then
+                -- если внутри этого объекта уже выбрана более точная ягода — контейнер не берём
+                for sel in pairs(final) do
+                    if sel ~= v and sel:IsDescendantOf(v) then
+                        skip = true
+                        break
+                    end
+                end
+            end
+            if not skip then
+                local pt = berryPickPart(v)
+                if pt then
+                    final[v] = true
+                    o[#o + 1] = { obj = v, part = pt, name = berryDisplayName(v) }
+                end
+            end
+        end
+    end
+    berryDiag.raw = raw
+    berryDiag.rawSample = rawSample
+    berryDiag.accepted = #o
     return o
 end
 local function berries(force) return cached("berries", 1.5, scanBerries, force) end
@@ -716,6 +1231,35 @@ local function invoke(...)
     local a = { ... }
     local ok, res = pcall(function() return c:InvokeServer(unpack(a)) end)
     if ok then return res end
+end
+local function getCommE()
+    local r = RS:FindFirstChild("Remotes")
+    return r and r:FindFirstChild("CommE") or nil
+end
+-- FireServer на CommE (Ken вкл/выкл идёт через CommE:FireServer("Ken", true/false),
+-- как в референс-скрипте; CommF_ с "Ken" на текущих серверах часто игнорируется).
+local function fireCommE(...)
+    local c = getCommE()
+    if not c then return false end
+    local a = { ... }
+    local ok = pcall(function() c:FireServer(unpack(a)) end)
+    return ok
+end
+local function attrBool(obj, key)
+    if not obj then return nil end
+    local ok, v = pcall(function() return obj:GetAttribute(key) end)
+    if ok and type(v) == "boolean" then return v end
+    return nil
+end
+-- Атрибуты KenActive / BusoEnabled выставляет сама игра: true — хали активно,
+-- false — выключено, nil — атрибута нет (состояние неизвестно).
+local function hakiActive(kind)
+    local ch = p.Character
+    local key = (kind == "Ken") and "KenActive" or "BusoEnabled"
+    local a, b = attrBool(p, key), attrBool(ch, key)
+    if a == true or b == true then return true end
+    if a == false or b == false then return false end
+    return nil
 end
 -- ===== ВЫБОР ЦЕЛЕЙ =====
 local stopWarned = false
@@ -779,16 +1323,36 @@ local function targetList()
             end
         end
     end
+    -- Kill Aura по игрокам: только когда включены и Aura, и PvP-режим
+    if S.Aura and C.PvP then
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if validPlayer(pl) then
+                local ch = pl.Character
+                local r = ch and ch:FindFirstChild("HumanoidRootPart")
+                if r and r:IsA("BasePart") then
+                    local d = (r.Position - hpos).Magnitude
+                    if d <= auraLim then
+                        out[#out + 1] = {
+                            player = pl, r = r, d = d, boss = false,
+                            farm = false, aura = true, isPlayer = true
+                        }
+                    end
+                end
+            end
+        end
+    end
     table.sort(out, function(a, b)
         if wantBoss and a.boss ~= b.boss then return a.boss end
         if a.farm ~= b.farm then return a.farm end
+        local ap, bp = a.isPlayer == true, b.isPlayer == true
+        if ap ~= bp then return not ap end
         return a.d < b.d
     end)
     return out
 end
 
 -- ===== TP + ПРИОРИТЕТЫ НАВИГАЦИИ =====
-local PRIO = { chest = 3, berry = 4, farm = 5, boss = 5, gift = 6, combat = 7, manual = 10 }
+local PRIO = { chest = 8, berry = 8, farm = 5, boss = 5, gift = 9, combat = 7, manual = 10 }
 local tpGoal, tpUntil, tpRetry = nil, 0, 0
 local nav = { owner = nil, untilT = 0, priority = 0 }
 
@@ -798,6 +1362,39 @@ local function navAllowed(owner, priority, now)
         return false
     end
     return true
+end
+
+-- TP-подготовка из референса: НЕ анкорим персонажа (Blox Fruits после анкора
+-- отклоняет удары), обнуляем скорости, снимаем PlatformStand/Sit и на время
+-- перелёта отключаем коллизии, чтобы не застревать в геометрии.
+local tpSavedCol = {}
+local function tpPrep(h)
+    local ch = p.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    pcall(function()
+        h.Anchored = false
+        h.AssemblyLinearVelocity = Vector3.zero
+        h.AssemblyAngularVelocity = Vector3.zero
+        if hum then
+            hum.PlatformStand = false
+            hum.Sit = false
+        end
+        if ch and not S.NC then
+            for _, part in ipairs(ch:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    if tpSavedCol[part] == nil then tpSavedCol[part] = part.CanCollide end
+                    if part.CanCollide then part.CanCollide = false end
+                end
+            end
+        end
+    end)
+end
+
+local function tpRestore()
+    for part, c in pairs(tpSavedCol) do
+        if part.Parent then pcall(function() part.CanCollide = c end) end
+    end
+    table.clear(tpSavedCol)
 end
 
 local function tp(cf, force, owner, lockTime, priority)
@@ -812,21 +1409,25 @@ local function tp(cf, force, owner, lockTime, priority)
     end
 
     local goal = cf
+    local rot = goal - goal.Position
     local dist = (goal.Position - h.Position).Magnitude
+    tpPrep(h)
     if dist > 300 or force then
         local n = math.clamp(math.ceil(dist / 350), 1, 6)
         local from = h.Position
         for i = 1, n do
-            if not alive() then return false end
+            if not alive() then tpRestore() return false end
             local hh = hrp()
-            if not hh then return false end
+            if not hh then tpRestore() return false end
             local pos = from:Lerp(goal.Position, i / n)
+            hh.Anchored = false
             hh.AssemblyLinearVelocity = Vector3.zero
-            hh.CFrame = CFrame.new(pos)
-            if C.ServerTP and i == n then pcall(invoke, "Teleport", CFrame.new(pos)) end
+            hh.CFrame = CFrame.new(pos) * rot
+            if C.ServerTP and i == n then pcall(invoke, "Teleport", CFrame.new(pos) * rot) end
             task.wait(0.04)
         end
     else
+        h.Anchored = false
         h.AssemblyLinearVelocity = Vector3.zero
         h.CFrame = goal
         if C.ServerTP then pcall(invoke, "Teleport", goal) end
@@ -834,6 +1435,11 @@ local function tp(cf, force, owner, lockTime, priority)
     if C.AntiRubber then
         tpGoal, tpUntil = goal, tick() + 0.9
     end
+    -- вернуть коллизии после перелёта (не мгновенно, чтобы не застрять на выходе)
+    task.delay(0.4, function()
+        if not alive() then return end
+        tpRestore()
+    end)
     return true
 end
 
@@ -876,13 +1482,36 @@ local UTILITY = {
     glider = true, balloon = true, horn = true, flute = true, drum = true
 }
 
+-- Удочка перехватывает RegisterAttack (удар не проходит), а рейд-чип нельзя
+-- экипировать как оружие — оба исключаем из выбора и снимаем перед ударом.
+local function isFishingRod(t)
+    if not t then return false end
+    local tip = t.ToolTip and tostring(t.ToolTip) or ""
+    if tip:find("Fishing", 1, true) or tip:find("Rod", 1, true) then return true end
+    return tostring(t.Name):find("Rod", 1, true) ~= nil
+end
+
+local function isRaidChip(t)
+    return t ~= nil and tostring(t.Name):find("Microchip", 1, true) ~= nil
+end
+
 local function toolText(t)
     return (t.Name .. " " .. tostring(t.ToolTip or "")):lower()
 end
 
 local function toolKind(t)
     if not t then return "Other" end
+    if isFishingRod(t) or isRaidChip(t) then return "Other" end
     if UTILITY[normName(t.Name)] then return "Other" end
+    local tip = tostring(t.ToolTip or ""):lower()
+    -- Blox Fruits сам помечает тип инструмента в ToolTip: "Sword"/"Melee"/"Gun"/"Blox Fruit"
+    if tip == "blox fruit" then return "Fruit" end
+    if tip == "sword" then return "Sword" end
+    if tip == "melee" then return "Melee" end
+    if tip == "gun" then return "Gun" end
+    -- фрукт также опознаётся по атрибуту OriginalName вида "Flame-Fruit" (референс)
+    local okO, orig = pcall(function() return t:GetAttribute("OriginalName") end)
+    if okO and type(orig) == "string" and orig:find("-", 1, true) then return "Fruit" end
     local n = toolText(t)
     if n:find("fruit", 1, true) then return "Fruit" end
     for _, mode in ipairs({ "Sword", "Melee", "Gun" }) do
@@ -894,6 +1523,7 @@ local function toolKind(t)
 end
 
 local function scoreTool(t, mode)
+    if isFishingRod(t) or isRaidChip(t) then return -1 end
     local kind = toolKind(t)
     if UTILITY[normName(t.Name)] then return -1 end
     if mode and mode ~= "Auto" then
@@ -953,7 +1583,10 @@ local function bestTool()
     if not best or bs < 0 then
         best, bs = nil, -1
         for _, t in ipairs(list) do
-            if not UTILITY[normName(t.Name)] then best, bs = t, 0 break end
+            if not UTILITY[normName(t.Name)] and not isFishingRod(t) and not isRaidChip(t) then
+                best, bs = t, 0
+                break
+            end
         end
     end
     return best, bs
@@ -967,9 +1600,18 @@ local function ensureEquip(force)
     if not ch then return end
     local hum = ch:FindFirstChildOfClass("Humanoid")
     if not hum then return end
+    local cur = ch:FindFirstChildOfClass("Tool")
+    -- Удочка/рейд-чип в руках ломают удары — снимаем их сразу.
+    if cur and (isFishingRod(cur) or isRaidChip(cur)) then
+        pcall(function() hum:UnequipTools() end)
+        cur = nil
+        if force then
+            -- даём кадр на снятие, затем наденем нормальное оружие
+            task.wait(0.05)
+        end
+    end
     local best, sc = bestTool()
     if not best or sc < 0 then return end
-    local cur = ch:FindFirstChildOfClass("Tool")
     if cur == best and not force then return end
     pcall(function() hum:EquipTool(best) end)
 end
@@ -1032,10 +1674,15 @@ local function attack(pos, waitFrame)
     local ch = p.Character
     if not ch then return false end
     local t = ch:FindFirstChildOfClass("Tool")
+    if t and (isFishingRod(t) or isRaidChip(t)) then
+        local hum = ch:FindFirstChildOfClass("Humanoid")
+        if hum then pcall(function() hum:UnequipTools() end) end
+        t = nil
+    end
     if not t then
         ensureEquip(true)
         t = ch:FindFirstChildOfClass("Tool")
-        if not t then return false end
+        if not t or isFishingRod(t) or isRaidChip(t) then return false end
     end
     if pos then aimAt(pos) end
     if waitFrame and pos then
@@ -1045,6 +1692,40 @@ local function attack(pos, waitFrame)
     if cd and cd:IsA("NumberValue") then pcall(function() cd.Value = 0 end) end
     local ok = pcall(function() t:Activate() end)
     return ok
+end
+
+-- ===== УДАР ЧЕРЕЗ Modules.Net (референс: RE/RegisterAttack + RE/RegisterHit) =====
+-- RegisterHit принимает (part, {}, nil, hitId), где hitId — настоящий идентификатор,
+-- перехваченный из клиентского RegisterHit (см. GUARD.lastHitId в хуке __namecall).
+-- Пока hitId не поймали — не шлём (сервер всё равно отклонит), работает обычный Activate.
+local netCombo = 0
+local function netReady()
+    if not C.NetHit then return false end
+    local ra, rh = hitEvents()
+    return (ra ~= nil and rh ~= nil and GUARD.lastHitId ~= nil)
+end
+
+local function netAttackMany(parts)
+    if not C.NetHit or not parts or #parts == 0 then return 0 end
+    local ra, rh = hitEvents()
+    if not (ra and rh) or not GUARD.lastHitId then return 0 end
+    local ch = p.Character
+    local eq = ch and ch:FindFirstChildOfClass("Tool")
+    if eq and (isFishingRod(eq) or isRaidChip(eq)) then return 0 end
+    local hitId = GUARD.lastHitId
+    netCombo = (netCombo % 4) + 1
+    local ok, cnt = pcall(function()
+        ra:FireServer(0.4, netCombo)
+        local n = 0
+        for _, part in ipairs(parts) do
+            if part and part.Parent then
+                rh:FireServer(part, {}, nil, hitId)
+                n = n + 1
+            end
+        end
+        return n
+    end)
+    return (ok and tonumber(cnt)) or 0
 end
 
 -- Реальные скиллы Blox Fruits — это клавиши Z/X/C у надетого инструмента.
@@ -1152,21 +1833,66 @@ local hakiOn = false
 local combatFleeUntil = 0
 local combatBusyUntil = 0
 local giftBusy = false
-local function hasBuso()
+-- анти-смерть: пока retreating == true, бой/магнит/сбор ждут, персонаж висит в безопасной точке и лечится
+local retreating = false
+-- магнит держит мобов в куче: пока now < magnetUntil, бой не кружит вокруг цели
+local magnetUntil = 0
+-- приоритет сбора (сундуки/ягоды): бой и move-loop ждут, пока now < lootUntil
+local lootUntil, lootOwner = 0, nil
+local function lootBusy(owner, now)
+    now = now or tick()
+    return now < lootUntil and lootOwner ~= owner
+end
+local function lootClaim(owner, t)
+    lootOwner = owner
+    lootUntil = tick() + (t or 1.0)
+end
+
+-- Ягоды, которые не удалось собрать с 3 попыток, временно пропускаем (общий список
+-- для сборщика ягод и для сундуков, чтобы сундук не пытался открыть тот же объект).
+local berrySkip, berryTries = {}, {}
+local function hasNearbyBerry(h)
+    if not S.Berry or not h then return false end
+    local now = tick()
+    for _, b in ipairs(berries()) do
+        if b.part and b.part.Parent and not (berrySkip[b.obj] and now < berrySkip[b.obj]) then
+            if (b.part.Position - h.Position).Magnitude <= C.BerryR then return true end
+        end
+    end
+    return false
+end
+
+-- Чтение флагов Ken/Buso: сначала Character (HasBuso/HasKen — BoolValue или эффект),
+-- затем PlayerData/Data, затем атрибуты. nil = состояние неизвестно (тогда не спамим).
+local function flagState(name)
+    -- 1) атрибуты игры (KenActive / BusoEnabled) — приоритетный источник, как в референсе
+    local ha = hakiActive(name)
+    if ha ~= nil then return ha end
     local ch = p.Character
-    if not ch then return false end
-    for _, n in ipairs({ "HasBuso", "Buso" }) do
-        local v = ch:FindFirstChild(n)
-        if v then
-            if v:IsA("BoolValue") then
-                if v.Value then return true end
-            else
+    if ch then
+        for _, n in ipairs({ "Has" .. name, name }) do
+            local node = ch:FindFirstChild(n)
+            if node then
+                if node:IsA("BoolValue") then return node.Value end
                 return true
             end
         end
+        local ok, a = pcall(function() return ch:GetAttribute("Has" .. name) end)
+        if ok and type(a) == "boolean" then return a end
+        local ok2, a2 = pcall(function() return ch:GetAttribute(name) end)
+        if ok2 and type(a2) == "boolean" then return a2 end
     end
-    local ok, attr = pcall(function() return ch:GetAttribute("HasBuso") end)
-    return ok and attr == true
+    local v = statValue(name)
+    if v ~= nil then
+        if type(v) == "boolean" then return v end
+        if type(v) == "number" then return v > 0 end
+        if type(v) == "string" then
+            local l = v:lower()
+            if l == "true" or l == "1" then return true end
+            if l == "false" or l == "0" then return false end
+        end
+    end
+    return nil
 end
 
 local function equippedKind()
@@ -1188,36 +1914,236 @@ local function orbitDistance(kind)
     return math.clamp(C.KeepDist, 2.5, 6)
 end
 
+local function interactRoots(obj, part)
+    local roots, seen = {}, {}
+    local function add(x)
+        if x and not seen[x] then
+            seen[x] = true
+            roots[#roots + 1] = x
+        end
+    end
+    add(part)
+    add(obj)
+    -- Если выбранной ягодой оказалась часть модели, смотрим ещё и родителя-модель:
+    -- ProximityPrompt/ClickDetector часто висит на модели, а не на самой части.
+    -- Папки и чужие большие модели не сканируем.
+    if obj and obj:IsA("BasePart") then
+        local par = obj.Parent
+        for _ = 1, 2 do
+            if not par or par == workspace or par:IsA("Folder") then break end
+            local pp = par.Parent
+            local related = berryContainerName(par.Name) or berryFlavor(par.Name) ~= nil
+            if not related and pp and pp ~= workspace then
+                related = berryContainerName(pp.Name) or berryFlavor(pp.Name) ~= nil
+            end
+            if not related then break end
+            add(par)
+            par = par.Parent
+        end
+    end
+    return roots
+end
+
+local function findNear(obj, part, className)
+    for _, root in ipairs(interactRoots(obj, part)) do
+        local ok, found = pcall(function()
+            if root:IsA(className) then return root end
+            return root:FindFirstChildWhichIsA(className, true)
+        end)
+        if ok and found then return found end
+    end
+    return nil
+end
+
 local function fireProximity(obj, part)
-    if not fireproximityprompt then return end
-    local pr = obj and obj:FindFirstChildWhichIsA("ProximityPrompt", true)
-    if not pr and part then pr = part:FindFirstChildWhichIsA("ProximityPrompt", true) end
-    if pr then pcall(function() fireproximityprompt(pr) end) end
+    local pr = findNear(obj, part, "ProximityPrompt")
+    if not pr then return false end
+    pcall(function()
+        pr.HoldDuration = 0
+        pr.RequiresLineOfSight = false
+        if pr.MaxActivationDistance < 50 then pr.MaxActivationDistance = 50 end
+    end)
+    if fireproximityprompt then pcall(fireproximityprompt, pr) end
+    pcall(function() pr:InputHoldBegin() end)
+    pcall(function() pr:InputHoldEnd() end)
+    return true
+end
+
+-- Максимально полный сбор ягоды: ClickDetector + ProximityPrompt + Touch.
+local function collectBerry(b, h)
+    if not b then return false end
+    local obj, part = b.obj, b.part
+    if not part or not part.Parent then return false end
+    local okAny = false
+    local cd = findNear(obj, part, "ClickDetector")
+    if cd and fireclickdetector then
+        pcall(fireclickdetector, cd)
+        okAny = true
+    end
+    if fireProximity(obj, part) then okAny = true end
+    if h then
+        local okT = pcall(function()
+            firetouchinterest(h, part, 0)
+            firetouchinterest(h, part, 1)
+        end)
+        if okT then okAny = true end
+    end
+    return okAny
 end
 
 guard("combat", function()
-    local lastSkill, lastAtk, lastBuso, lastEngageTp = 0, 0, 0, 0
+    local lastSkill, lastAtk, lastEngageTp = 0, 0, 0, 0
     local orbitDir, orbitFlipT = 1, 0
     local lastHp = nil
     local atkIdx = 0
-    local fleeReady = 0
     local stabilizeUntil = 0
     local evadeUntil = 0
     local walking, lastWalk = false, 0
+    local retreatStart, retreatPos, retreatHome = 0, nil, nil
+    local retreatCool = 0
+    local lastKenCheck, lastBusoCheck, kenNext, busoNext = 0, 0, 0, 0
+    local kenUnknownTried, busoUnknownTried = false, false
     while alive() do
         task.wait(C.Delay)
         local now = tick()
+        local h = hrp()
+        local ch = p.Character
+        local human = ch and ch:FindFirstChildOfClass("Humanoid")
+        if not h or not human or human.Health <= 0 then
+            lastHp = nil
+            continue
+        end
+
+        -- Auto Haki: Ken/Buso не просто «включить один раз», а поддерживать включёнными.
+        -- Если состояние известно и флаг false — включаем; если неизвестно — один раз
+        -- за жизнь (после респавна hakiOn сбрасывается и включаем заново).
         if S.Haki then
             if not hakiOn then
                 hakiOn = true
-                pcall(invoke, "Ken", true)
+                lastKenCheck, lastBusoCheck, kenNext, busoNext = 0, 0, 0, 0
+                kenUnknownTried, busoUnknownTried = false, false
             end
-            if now - lastBuso > 4 then
-                lastBuso = now
-                if not hasBuso() then pcall(invoke, "Buso") end
+            if now - lastKenCheck > 0.7 then
+                lastKenCheck = now
+                if now >= kenNext then
+                    local k = flagState("Ken")
+                    if k == true then
+                        kenUnknownTried = true
+                    elseif k == false or (k == nil and not kenUnknownTried) then
+                        if k == nil then kenUnknownTried = true end
+                        kenNext = now + (k == false and 3 or 15)
+                        if not fireCommE("Ken", true) then pcall(invoke, "Ken", true) end
+                    end
+                end
+            end
+            if now - lastBusoCheck > 1.2 then
+                lastBusoCheck = now
+                if now >= busoNext then
+                    local b = flagState("Buso")
+                    if b == true then
+                        busoUnknownTried = true
+                    elseif b == false or (b == nil and not busoUnknownTried) then
+                        if b == nil then busoUnknownTried = true end
+                        busoNext = now + (b == false and 2.5 or 15)
+                        pcall(invoke, "Buso")
+                    end
+                end
             end
         else
-            hakiOn = false
+            if hakiOn then
+                hakiOn = false
+                -- выключаем Ken, если он горел, чтобы не жрал энергию впустую
+                if hakiActive("Ken") == true then pcall(fireCommE, "Ken", false) end
+            end
+        end
+
+        -- анти-стан / анти-рэгдолл (как в референсе: PlatformStand=false + сброс
+        -- атрибутов Stun/Stunned, которые игра ставит при стане)
+        if C.Combat then
+            pcall(function()
+                local st = human:GetState()
+                if st == Enum.HumanoidStateType.Ragdoll or st == Enum.HumanoidStateType.FallingDown
+                    or st == Enum.HumanoidStateType.PlatformStanding or st == Enum.HumanoidStateType.Physics then
+                    human.PlatformStand = false
+                    human:ChangeState(Enum.HumanoidStateType.Running)
+                end
+            end)
+            if ch then
+                for _, a in ipairs({ "Stun", "Stunned" }) do
+                    if attrBool(ch, a) == true then pcall(function() ch:SetAttribute(a, false) end) end
+                end
+            end
+        end
+
+        -- ===== АНТИ-СМЕРТЬ =====
+        -- Работает всегда, даже если фарм/аура выключены. При HP <= порога или резком
+        -- крупном ударе мгновенно уходим высоко в сторону и висим там, пока здоровье
+        -- не восстановится (мобы/магнит/сбор в это время не работают).
+        local maxHpNow = math.max(human.MaxHealth, 1)
+        local hposNow = h.Position
+        local hpFracNow = human.Health / maxHpNow
+        local hpDropFrac = 0
+        if lastHp and lastHp > human.Health then
+            hpDropFrac = (lastHp - human.Health) / maxHpNow
+        end
+        if not C.Survive and retreating then
+            retreating, retreatStart, retreatPos, retreatHome = false, 0, nil, nil
+            combatFleeUntil = 0
+            retreatCool = 0
+        end
+        if C.Survive then
+            local healFrac = math.max(0.9, math.min(0.98, C.RetreatHP / 100 + 0.2))
+            if retreating then
+                if hpFracNow >= healFrac or now - retreatStart > 45 then
+                    local timedOut = hpFracNow < healFrac
+                    local backHome = retreatHome
+                    retreating, retreatStart, retreatPos, retreatHome = false, 0, nil, nil
+                    combatFleeUntil = 0
+                    lastHp = nil
+                    evadeUntil = 0
+                    if timedOut then retreatCool = now + 4 end
+                    if backHome then
+                        pcall(function()
+                            h.AssemblyLinearVelocity = Vector3.zero
+                            h.CFrame = CFrame.new(backHome)
+                        end)
+                        if C.AntiRubber and not S.Fly then
+                            tpGoal, tpUntil = CFrame.new(backHome), tick() + 0.45
+                        end
+                    end
+                    log(string.format("возврат в бой (HP %d%%%s)", math.floor(hpFracNow * 100),
+                        timedOut and ", таймаут отхода" or ""))
+                else
+                    if walking then walking = false; stopWalk() end
+                    tpGoal = nil
+                    combatFleeUntil = now + 0.35
+                    combatBusyUntil = now + 0.5
+                    pcall(function()
+                        h.AssemblyLinearVelocity = Vector3.zero
+                        h.CFrame = CFrame.new(retreatPos)
+                    end)
+                    continue
+                end
+            elseif (hpFracNow * 100 <= C.RetreatHP or hpDropFrac >= 0.24) and now >= retreatCool then
+                retreating = true
+                retreatStart = now
+                retreatHome = Vector3.new(hposNow.X, hposNow.Y + 10, hposNow.Z)
+                retreatPos = Vector3.new(hposNow.X + 650, hposNow.Y + 420, hposNow.Z + 650)
+                magnetUntil = 0
+                evadeUntil = 0
+                lastHp = nil
+                if walking then walking = false; stopWalk() end
+                tpGoal = nil
+                combatFleeUntil = now + 0.35
+                combatBusyUntil = now + 0.5
+                pcall(function()
+                    h.AssemblyLinearVelocity = Vector3.zero
+                    h.CFrame = CFrame.new(retreatPos)
+                end)
+                log(string.format("HP %d%% (урон %.0f%%) — безопасный отход",
+                    math.floor(hpFracNow * 100), hpDropFrac * 100))
+                continue
+            end
         end
 
         local farmWanted = (S.Farm or S.Air) and farmAllowed()
@@ -1233,27 +2159,14 @@ guard("combat", function()
             continue
         end
 
-        local h = hrp()
-        local ch = p.Character
-        local human = ch and ch:FindFirstChildOfClass("Humanoid")
-        if not h or not human or human.Health <= 0 then
-            lastHp = nil
+        -- Пауза боя на сбор (сундук/ягода) или свип подарков
+        if giftBusy or now < lootUntil then
+            if walking then walking = false; stopWalk() end
+            lastHp = human.Health
             continue
         end
-        if giftBusy then continue end
 
-        -- анти-стан / анти-рэгдолл
-        if C.Combat then
-            pcall(function()
-                local st = human:GetState()
-                if st == Enum.HumanoidStateType.Ragdoll or st == Enum.HumanoidStateType.FallingDown
-                    or st == Enum.HumanoidStateType.PlatformStanding or st == Enum.HumanoidStateType.Physics then
-                    human.PlatformStand = false
-                    human:ChangeState(Enum.HumanoidStateType.Running)
-                end
-            end)
-        end
-
+        local flying = S.Fly
         ensureEquip()
         local kind = equippedKind()
         local atkR = attackRange(kind)
@@ -1262,7 +2175,8 @@ guard("combat", function()
         local list = targetList()
         local usable = {}
         for _, t in ipairs(list) do
-            if t.r and t.r.Parent then
+            -- validTarget: моб (validMob) ИЛИ игрок (validPlayer — не друг/Cup/тим/игнор)
+            if t.r and t.r.Parent and validTarget(t) then
                 if (not t.aura) or t.d <= C.AuraR then
                     usable[#usable + 1] = t
                 end
@@ -1284,8 +2198,6 @@ guard("combat", function()
         local hpos = h.Position
         local dist = (tpos - hpos).Magnitude
 
-        local flying = S.Fly
-
         -- получили урон -> шаг в сторону + прыжок (в полёте не трогаем CFrame)
         if not flying and C.Dodge and lastHp and human.Health < lastHp - 0.5 then
             local away = Vector3.new(hpos.X - tpos.X, 0, hpos.Z - tpos.Z)
@@ -1306,29 +2218,6 @@ guard("combat", function()
             dist = (tpos - hpos).Magnitude
         end
         lastHp = human.Health
-
-        -- мало HP -> короткий отход вверх, потом снова в бой
-        local hpFrac = human.Health / math.max(human.MaxHealth, 1)
-        if not flying and C.Dodge and hpFrac < 0.32 and now > combatFleeUntil and now > fleeReady then
-            combatFleeUntil = now + 1.3
-            fleeReady = now + 4.5
-            if walking then walking = false; stopWalk() end
-            tpGoal = nil
-            pcall(function()
-                h.AssemblyLinearVelocity = Vector3.zero
-                h.CFrame = CFrame.new(Vector3.new(hpos.X, hpos.Y + 38, hpos.Z))
-            end)
-            log("HP " .. math.floor(hpFrac * 100) .. "% — отход")
-            continue
-        end
-        if now < combatFleeUntil then
-            tpGoal = nil
-            if not flying then
-                local hover = Vector3.new(hpos.X, tpos.Y + C.AirH + 28, hpos.Z)
-                pcall(function() h.CFrame = CFrame.lookAt(hpos:Lerp(hover, 0.25), tpos) end)
-            end
-            continue
-        end
 
         -- Для ближнего боя в воздухе опускаемся ниже: на высоте 10+ st
         -- хитбокс Melee/Sword физически не достаёт до моба.
@@ -1379,7 +2268,7 @@ guard("combat", function()
                     pcall(function() human:MoveTo(Vector3.new(tpos.X, hpos.Y, tpos.Z)) end)
                 end
                 aimAt(tpos)
-            elseif C.Combat then
+            elseif C.Combat and now >= magnetUntil then
                 if walking then walking = false; stopWalk() end
                 -- Небольшое кружение на месте, чтобы не терять хитбокс.
                 -- Шаг для ближнего боя ограничен, иначе персонаж «улетает»
@@ -1412,15 +2301,17 @@ guard("combat", function()
             end
         end
 
-        -- Удар: ОДИН Activate за цикл (C.AtkCd), только по цели в реальной
-        -- дальности оружия и после стабилизации позиции. Цели перебираются
-        -- по кругу, поэтому Kill Aura бьёт всех в радиусе по очереди.
+        -- Удар: ОДИН цикл за C.AtkCd. Сначала Activate по цели в реальной дальности
+        -- оружия (заодно игра шлёт свой RegisterHit → перехват свежего hitId), затем,
+        -- если hitId уже пойман, добиваем ВСЕ цели в радиусе через
+        -- RE/RegisterAttack + RE/RegisterHit (attackMany из референса): так Kill Aura
+        -- задевает сразу и мобов, и игроков, а не только одну цель.
         now = tick()
         if now >= stabilizeUntil and now - lastAtk >= C.AtkCd then
-            local hitList = {}
+            local hitList, netList = {}, {}
             local hp = h.Position
             for _, t in ipairs(usable) do
-                if t.r and t.r.Parent and validMob(t.m) then
+                if t.r and t.r.Parent and validTarget(t) then
                     local tp2 = t.r.Position
                     local d3 = (tp2 - hp).Magnitude
                     local ok2 = d3 <= atkR
@@ -1428,6 +2319,10 @@ guard("combat", function()
                         ok2 = math.abs(tp2.Y - hp.Y) <= atkR - 1
                     end
                     if ok2 then hitList[#hitList + 1] = t end
+                    -- С включённой аурой Net-удары летят по всем целям (мобы+игроки)
+                    -- в радиусе AuraR-2; без ауры — только в реальной дальности оружия.
+                    local reach = S.Aura and math.max(atkR, C.AuraR - 2) or atkR
+                    if d3 <= reach then netList[#netList + 1] = t.r end
                 end
             end
             if #hitList > 0 then
@@ -1441,7 +2336,86 @@ guard("combat", function()
                     task.spawn(function() pcall(useSkills, apex) end)
                 end
             end
+            if C.NetHit and #netList > 0 and netReady() then
+                if netAttackMany(netList) > 0 then lastAtk = now end
+            end
         end
+    end
+end)
+
+-- ===== МАГНИТ МОБОВ =====
+-- Стягивает до C.MagnetMax мобов в кучу ПЕРЕД игроком, чтобы один удар/скилл
+-- задевал сразу несколько. Двигаем только тех мобов, которыми реально владеет
+-- клиент (или удалось забрать сетевое владение), иначе это был бы визуальный
+-- обман и удары шли бы мимо.
+local function mobRoot(m)
+    local r = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("HumanoidRootPart", true)
+    if r and r:IsA("BasePart") then return r end
+    return nil
+end
+
+local function canMoveMob(r)
+    if not r or not r.Parent or r.Anchored then return false end
+    pcall(function() r:SetNetworkOwner(p) end)
+    local ok, owner = pcall(function() return r:GetNetworkOwner() end)
+    if ok then return owner == p end
+    -- API недоступен в executor'е — полагаемся на авто-владение Roblox (как старый magnet)
+    return true
+end
+
+guard("magnet", function()
+    local ownCache = {}
+    while alive() do
+        task.wait(0.11)
+        local now = tick()
+        local h = hrp()
+        if not C.Magnet or not h or giftBusy or retreating or S.Fly then continue end
+        if now < lootUntil or now < combatFleeUntil then continue end
+        local farmWanted = (S.Farm or S.Air) and farmAllowed()
+        if not (farmWanted or S.Aura or S.Boss) then continue end
+
+        local hpos = h.Position
+        local look = h.CFrame.LookVector
+        look = Vector3.new(look.X, 0, look.Z)
+        if look.Magnitude < 0.1 then look = Vector3.new(0, 0, 1) end
+        look = look.Unit
+        local right = Vector3.new(-look.Z, 0, look.X)
+
+        local maxN = math.max(1, math.floor(tonumber(C.MagnetMax) or 6))
+        local maxR = tonumber(C.MagnetR) or 120
+        local pulled = 0
+        for _, t in ipairs(targetList()) do
+            if pulled >= maxN then break end
+            local m, r = t.m, t.r
+            if m and r and r.Parent and not t.boss and validMob(m) and t.d <= maxR then
+                local ent = ownCache[r]
+                if not ent or now - ent.t > 2.5 then
+                    ent = { t = now, ok = canMoveMob(r) }
+                    ownCache[r] = ent
+                end
+                if ent.ok then
+                    local slot = pulled
+                    local lat = 0
+                    if slot > 0 then
+                        local k = math.ceil(slot / 2)
+                        lat = ((slot % 2 == 1) and k or -k) * 1.7
+                    end
+                    local fwd = 3.2 + (slot % 2) * 0.5
+                    local dest = Vector3.new(
+                        hpos.X + look.X * fwd + right.X * lat,
+                        hpos.Y,
+                        hpos.Z + look.Z * fwd + right.Z * lat
+                    )
+                    pcall(function()
+                        r.AssemblyLinearVelocity = Vector3.zero
+                        r.AssemblyAngularVelocity = Vector3.zero
+                        r.CFrame = CFrame.lookAt(dest, hpos)
+                    end)
+                    pulled = pulled + 1
+                end
+            end
+        end
+        if pulled > 0 then magnetUntil = tick() + 0.35 end
     end
 end)
 
@@ -1449,22 +2423,28 @@ end)
 guard("move", function()
     local lastTp, lastBossTp = 0, 0
     local stuck, lastPos = 0, Vector3.new()
+    local bossCycle = 0
 
     while alive() do
         task.wait(0.2)
         local h = hrp()
         if not h then continue end
         local now = tick()
-        if now < combatFleeUntil then continue end
+        if retreating or now < lootUntil or now < combatFleeUntil then continue end
         local engaged = now < combatBusyUntil
 
         local farmWanted = (S.Farm or S.Air) and farmAllowed()
         if farmWanted and not giftBusy then
             local e = entry()
             if C.AutoQuest then ensureQuest(e) end
-            local list = targetList()
-            if #list > 0 then
-                local m = list[1]
+            -- Для перемещения берём только мобов: игроки из Kill Aura не должны
+            -- уводить фарм-луп с квестовой точки.
+            local mobList = {}
+            for _, t in ipairs(targetList()) do
+                if not t.isPlayer then mobList[#mobList + 1] = t end
+            end
+            if #mobList > 0 then
+                local m = mobList[1]
                 if C.Bring and not engaged and m.d > 70 and now - lastTp > 0.5 then
                     local airY = S.Air and C.AirH or 0
                     local dir = Vector3.new(h.Position.X - m.r.Position.X, 0, h.Position.Z - m.r.Position.Z)
@@ -1476,14 +2456,14 @@ guard("move", function()
                     end
                 end
             elseif not engaged and now - lastTp > 0.8 then
-                -- целей в загруженной зоне нет: идём в точку квеста
+                -- целей в загруженной зоне нет: идём в точную точку спавна квестового моба
                 local airY = S.Air and (C.AirH + 4) or 4
                 if tp(e.mobPos + Vector3.new(0, airY, 0), true, "farm", 0.2, PRIO.farm) then
                     lastTp = now
                 end
             end
 
-            if #list == 0 then
+            if #mobList == 0 then
                 if (h.Position - lastPos).Magnitude < 2 then
                     stuck = stuck + 1
                     if stuck >= 8 then
@@ -1500,19 +2480,19 @@ guard("move", function()
             end
         end
 
-        if S.Boss and C.Bring and not giftBusy and not engaged and now - lastBossTp > 0.7 then
+        if S.Boss and C.Bring and not giftBusy and not engaged then
             local best, bd = nil, math.huge
             for _, m in ipairs(enemies()) do
                 if isBoss(m.Name) and validMob(m) then
-                    local r = m:FindFirstChild("HumanoidRootPart")
+                    local r = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("HumanoidRootPart", true)
                     if r then
                         local d = (r.Position - h.Position).Magnitude
                         if d < bd then best, bd = m, d end
                     end
                 end
             end
-            if best and bd > 60 then
-                local r = best:FindFirstChild("HumanoidRootPart")
+            if best and bd > 60 and now - lastBossTp > 0.7 then
+                local r = best:FindFirstChild("HumanoidRootPart") or best:FindFirstChild("HumanoidRootPart", true)
                 if r then
                     local airY = S.Air and C.AirH or 0
                     local dir = Vector3.new(h.Position.X - r.Position.X, 0, h.Position.Z - r.Position.Z)
@@ -1520,6 +2500,19 @@ guard("move", function()
                     dir = dir.Unit
                     local dest = Vector3.new(r.Position.X + dir.X * 10, r.Position.Y + airY, r.Position.Z + dir.Z * 10)
                     if tp(CFrame.lookAt(dest, Vector3.new(r.Position.X, dest.Y, r.Position.Z)), nil, "boss", 0.2, PRIO.boss) then
+                        lastBossTp = now
+                        tpGoal = nil
+                    end
+                end
+            elseif not best and now - lastBossTp > 8 then
+                -- Босс ещё не заспавнен: патрулируем точки спавна своего моря,
+                -- чтобы оказаться рядом в момент респавна (данные из референса).
+                local pts = BOSS_SPAWNS[sea()]
+                if pts and #pts > 0 then
+                    bossCycle = (bossCycle % #pts) + 1
+                    local sp = pts[bossCycle][2]
+                    local airY = S.Air and C.AirH or 6
+                    if tp(CFrame.new(sp + Vector3.new(0, airY, 0)), true, "boss", 0.2, PRIO.boss) then
                         lastBossTp = now
                         tpGoal = nil
                     end
@@ -1533,9 +2526,11 @@ end)
 guard("chest", function()
     while alive() do
         task.wait(C.ChestD)
+        local now = tick()
         local h = hrp()
-        if not S.Chest or not h or giftBusy then continue end
-        if tick() < combatBusyUntil then continue end
+        if not S.Chest or not h or giftBusy or retreating then continue end
+        if now < combatFleeUntil then continue end
+        if lootBusy("chest", now) then continue end
         local best, bd = nil, math.huge
         for _, c in ipairs(chests()) do
             if c.part and c.part.Parent then
@@ -1544,8 +2539,11 @@ guard("chest", function()
             end
         end
         if not best then continue end
+        -- Забираем приоритет сбора: бой и move-loop на паузе, пока открываем сундук
+        lootClaim("chest", 0.9)
         if bd > 10 then
-            if not tp(best.part.CFrame + Vector3.new(0, 2, 0), nil, "chest", 0.35, PRIO.chest) then continue end
+            if not tp(best.part.CFrame + Vector3.new(0, 2, 0), nil, "chest", 0.4, PRIO.chest) then continue end
+            task.wait(0.06)
         end
         h = hrp()
         if not h then continue end
@@ -1563,33 +2561,57 @@ end)
 
 -- ===== ЯГОДЫ =====
 guard("berry", function()
+    local skip, tries = berrySkip, berryTries
     while alive() do
-        task.wait(0.5)
+        task.wait(0.35)
+        local now = tick()
         local h = hrp()
-        if not S.Berry or not h or giftBusy then continue end
-        if tick() < combatBusyUntil then continue end
+        if not S.Berry or not h or giftBusy or retreating then continue end
+        if now < combatFleeUntil then continue end
+        if lootBusy("berry", now) then continue end
         local best, bd = nil, math.huge
         for _, b in ipairs(berries()) do
-            if b.part and b.part.Parent then
+            if b.part and b.part.Parent and not (skip[b.obj] and now < skip[b.obj]) then
                 local d = (b.part.Position - h.Position).Magnitude
                 if d < bd and d <= C.BerryR then best, bd = b, d end
             end
         end
         if not best then continue end
-        if bd > 9 then
-            if not tp(best.part.CFrame + Vector3.new(0, 2, 0), nil, "berry", 0.35, PRIO.berry) then continue end
+        -- Ягоды важнее боя: combat/move/magnet ждут, пока lootUntil не истечёт
+        lootClaim("berry", 1.1)
+        if bd > 8 then
+            if not tp(best.part.CFrame + Vector3.new(0, 2, 0), nil, "berry", 0.45, PRIO.berry) then
+                skip[best.obj] = tick() + 1.5
+                continue
+            end
+            task.wait(0.07)
         end
         h = hrp()
         if not h then continue end
-        fireProximity(best.obj, best.part)
-        pcall(firetouchinterest, h, best.part, 0)
-        pcall(firetouchinterest, h, best.part, 1)
+        -- ClickDetector + ProximityPrompt + Touch, несколько раз с паузами
+        collectBerry(best, h)
+        task.wait(0.08)
+        collectBerry(best, h)
+        task.wait(0.12)
+        if best.part and best.part.Parent then
+            collectBerry(best, h)
+            task.wait(0.15)
+            if best.part and best.part.Parent then
+                local o = best.obj
+                tries[o] = (tries[o] or 0) + 1
+                if tries[o] >= 3 then
+                    skip[o] = tick() + 25
+                    tries[o] = 0
+                    log("ягода не собралась (пропуск 25с): " .. tostring(best.name or o.Name))
+                end
+            end
+        end
     end
 end)
 
 -- ===== MISC =====
 guard("misc", function()
-    local lastFlags, statFlip = 0, false
+    local lastFlags = 0
     while alive() do
         task.wait(2.5)
         syncGuard()
@@ -1613,13 +2635,34 @@ guard("misc", function()
             end
         end
 
-        if S.Stat then
-            local pts = tonumber(statValue("Points")) or 0
-            if pts > 0 then
-                statFlip = not statFlip
-                pcall(invoke, "AddPoint", statFlip and "Melee" or "Defense", 1)
-            end
+    end
+end)
+
+-- ===== АВТО-СТАТ =====
+-- AddPoint через CommF_ (как в референсе). Auto — по очереди Melee/Defense,
+-- иначе выбранный в UI стат. Если Points не читается из PlayerData — пробуем
+-- всё равно, но реже (раз в ~5с), чтобы не спамить remote впустую.
+guard("stat", function()
+    local flip = false
+    while alive() do
+        task.wait(0.9)
+        if not S.Stat then continue end
+        local pts = tonumber(statValue("Points"))
+        local amt = math.max(1, math.floor(tonumber(C.StatAmount) or 1))
+        if pts ~= nil then
+            if pts <= 0 then continue end
+            if amt > pts then amt = pts end
         end
+        local mode = C.StatMode
+        local stat
+        if not mode or mode == "Auto" then
+            flip = not flip
+            stat = flip and "Melee" or "Defense"
+        else
+            stat = mode
+        end
+        invoke("AddPoint", stat, amt)
+        if pts == nil then task.wait(4) end
     end
 end)
 
@@ -1688,7 +2731,7 @@ guard("gift", function()
         if not (S.Gift or force) then
             busy = false
             giftBusy = false
-        elseif not busy and (force or (left <= 25 and hourKey ~= lastGiftKey)) then
+        elseif not busy and not retreating and (force or (left <= 25 and hourKey ~= lastGiftKey)) then
             busy = true
             giftBusy = true
             lastGiftKey = hourKey
@@ -1699,7 +2742,7 @@ guard("gift", function()
             -- 1) сначала то, что уже лежит в мире
             local list = gifts(true)
             for _, g in ipairs(list) do
-                if not alive() then break end
+                if not alive() or retreating then break end
                 local h = hrp()
                 if not h then break end
                 if g.part and g.part.Parent then
@@ -1713,7 +2756,7 @@ guard("gift", function()
             -- 2) проход по точкам спавна; список подарков обновляется из кэша (TTL 1.2с),
             --    а не 84 полных GetDescendants на каждый проход
             for _, pt in ipairs(giftPoints()) do
-                if not alive() then break end
+                if not alive() or retreating then break end
                 if not hrp() then break end
                 tp(pt + Vector3.new(0, 3, 0), nil, "gift", C.GiftW + 0.15, PRIO.gift)
                 local cur = hrp()
@@ -1915,8 +2958,7 @@ guard("esp", function()
         local giftCol = Color3.fromRGB(255, 90, 90)
         local h = hrp()
         local hpos = h and h.Position or Vector3.new()
-        local cap = math.max(5, tonumber(C.ESPItems) or 60)
-        local lootUsed = 0
+        local cap = math.max(5, tonumber(C.ESPItems) or 100)
 
         if S.EM or S.EBo then
             for _, m in ipairs(enemies()) do
@@ -1933,36 +2975,43 @@ guard("esp", function()
                 end
             end
         end
-        if S.EF and lootUsed < cap then
+        -- Лут (фрукты/ягоды/сундуки/подарки): общий лимит по дистанции,
+        -- чтобы ягоды не пропадали из-за того, что лимит заняли фрукты/сундуки
+        local loot = {}
+        if S.EF then
             for _, row in ipairs(sortedByDist(fruits(), hpos)) do
-                if lootUsed >= cap then break end
-                local f = row.it
-                markESP(want, f.obj, orange, f.name or f.obj.Name, f.part, false)
-                lootUsed = lootUsed + 1
+                loot[#loot + 1] = { d = row.d, kind = "fruit", it = row.it }
             end
         end
-        if S.EB and lootUsed < cap then
+        if S.EB then
             for _, row in ipairs(sortedByDist(berries(), hpos)) do
-                if lootUsed >= cap then break end
-                local b = row.it
-                markESP(want, b.obj, violet, b.name or b.obj.Name, b.part, false)
-                lootUsed = lootUsed + 1
+                loot[#loot + 1] = { d = row.d, kind = "berry", it = row.it }
             end
         end
-        if S.EC and lootUsed < cap then
+        if S.EC then
             for _, row in ipairs(sortedByDist(chests(), hpos)) do
-                if lootUsed >= cap then break end
-                local c = row.it
-                markESP(want, c.obj, gold, c.name or c.obj.Name, c.part, false)
-                lootUsed = lootUsed + 1
+                loot[#loot + 1] = { d = row.d, kind = "chest", it = row.it }
             end
         end
-        if S.EG and lootUsed < cap then
+        if S.EG then
             for _, row in ipairs(sortedByDist(gifts(), hpos)) do
-                if lootUsed >= cap then break end
-                local g = row.it
-                markESP(want, g.obj, giftCol, "GIFT", g.part, false)
-                lootUsed = lootUsed + 1
+                loot[#loot + 1] = { d = row.d, kind = "gift", it = row.it }
+            end
+        end
+        if #loot > 1 then
+            table.sort(loot, function(a, b) return a.d < b.d end)
+        end
+        for i = 1, math.min(#loot, cap) do
+            local L = loot[i]
+            local it = L.it
+            if L.kind == "fruit" then
+                markESP(want, it.obj, orange, it.name or it.obj.Name, it.part, false)
+            elseif L.kind == "berry" then
+                markESP(want, it.obj, violet, it.name or it.obj.Name, it.part, false)
+            elseif L.kind == "chest" then
+                markESP(want, it.obj, gold, it.name or it.obj.Name, it.part, false)
+            else
+                markESP(want, it.obj, giftCol, "GIFT", it.part, false)
             end
         end
 
@@ -2127,7 +3176,7 @@ guard("hud", function()
                 "Gosha v%s | AC %s/%d | Lv %d | HP %d%%\nКвест: %s (%d-%d) %s\nЦель: %s | цели %d | враги %d | %.0fm\n$%s | FPS %d | Gift %02d:%02d | ESP %d\n---\n%s",
                 tostring(getgenv().GOSHA_VER), Anti.hooked and "OK" or "NO", tonumber(GUARD.kicks) or 0, lvl(), hp,
                 e.mob, e.min, e.max, hasQuest(e.quest, e.num) and "[взят]" or "[нет]",
-                list[1] and list[1].m.Name or "нет", #list, #enemies(), list[1] and list[1].d or 0,
+                list[1] and targetName(list[1]) or "нет", #list, #enemies(), list[1] and list[1].d or 0,
                 tostring(math.floor(cash())), fps, math.floor(left / 60), left % 60, espN,
                 table.concat(logLines, "\n"))
         end
@@ -2307,10 +3356,17 @@ local function buildDiagnostics()
 
     local list = targetList()
     if list[1] then
-        add("targets", #list .. " | ближ: " .. list[1].m.Name .. " " .. string.format("%.0f", list[1].d) .. " st")
+        local nPlayers = 0
+        for _, t in ipairs(list) do if t.isPlayer then nPlayers = nPlayers + 1 end end
+        add("targets", #list .. " (игроков " .. nPlayers .. ") | ближ: " .. targetName(list[1]) .. " "
+            .. string.format("%.0f", list[1].d) .. " st")
     else
         add("targets", "0 (цели не найдены в радиусе " .. tostring(C.Radius) .. ")")
     end
+    add("pvp", "PvP=" .. tostring(C.PvP) .. " skipFriends=" .. tostring(C.PvPSkipFriends)
+        .. " skipCup=" .. tostring(C.PvPSkipCup) .. " skipTeam=" .. tostring(C.PvPSkipTeam) .. " ignore=" .. tostring(C.PvPIgnore)
+        .. " NetHit=" .. tostring(C.NetHit) .. " hitId=" .. tostring(GUARD.lastHitId or "нет")
+        .. " captured=" .. tostring(GUARD.hitCaptured == true))
 
     local curTool = p.Character and p.Character:FindFirstChildOfClass("Tool")
     add("equipped", curTool and curTool.Name or "нет")
@@ -2332,10 +3388,17 @@ local function buildDiagnostics()
         .. " Aim=" .. tostring(C.Aim) .. " kind=" .. tostring(equippedKind())
         .. " AuraR=" .. tostring(C.AuraR) .. " Bring=" .. tostring(C.Bring)
         .. " AtkCd=" .. tostring(C.AtkCd) .. " Sync=" .. tostring(C.SyncDelay))
+    add("survive", "Survive=" .. tostring(C.Survive) .. " Retreat=" .. tostring(retreating)
+        .. " RetreatHP=" .. tostring(C.RetreatHP) .. "% Magnet=" .. tostring(C.Magnet)
+        .. "/" .. tostring(C.MagnetMax) .. "@" .. tostring(C.MagnetR)
+        .. " loot=" .. tostring(lootOwner or "-"))
     add("speeds", "Delay=" .. tostring(C.Delay) .. " SkillCd=" .. tostring(C.SkillCd)
         .. " KeepDist=" .. tostring(C.KeepDist) .. " Strafe=" .. tostring(C.Strafe))
+    add("stat", "Auto=" .. tostring(S.Stat) .. " mode=" .. tostring(C.StatMode)
+        .. " amount=" .. tostring(C.StatAmount) .. " points=" .. tostring(statValue("Points")))
     add("scanFruits", #fruits(true))
-    add("scanBerries", #berries(true))
+    add("scanBerries", #berries(true) .. " | raw=" .. tostring(berryDiag.raw)
+        .. " sample=[" .. table.concat(berryDiag.rawSample, ", ") .. "]")
     add("scanChests", #chests(true))
     add("scanGifts", #gifts(true))
     local espN = 0
@@ -2440,9 +3503,11 @@ local TABS = {
     { t = "toggle", n = "Auto Farm Air", d = false, get = function() return S.Air end, set = function(v) S.Air = v end },
     { t = "toggle", n = "Kill Aura", d = false, get = function() return S.Aura end, set = function(v) S.Aura = v end },
     { t = "toggle", n = "Auto Boss", d = false, get = function() return S.Boss end, set = function(v) S.Boss = v end },
-    { t = "toggle", n = "PvP-режим (кружение/антистан)", d = true, get = function() return C.Combat end, set = function(v) C.Combat = v end },
+    { t = "toggle", n = "Кружение у цели + антистан", d = true, get = function() return C.Combat end, set = function(v) C.Combat = v end },
     { t = "toggle", n = "Уклонение от урона", d = true, get = function() return C.Dodge end, set = function(v) C.Dodge = v end },
     { t = "toggle", n = "Авто-прицел камеры", d = true, get = function() return C.Aim end, set = function(v) C.Aim = v end },
+    { t = "toggle", n = "Mob Magnet (сбор мобов в кучу)", d = true, get = function() return C.Magnet end, set = function(v) C.Magnet = v end },
+    { t = "toggle", n = "Анти-смерть (отход + хил)", d = true, get = function() return C.Survive end, set = function(v) C.Survive = v end },
     { t = "toggle", n = "TP-сближение к цели (выкл — пешком)", d = true, get = function() return C.Bring end, set = function(v) C.Bring = v end },
     { t = "toggle", n = "Авто-квест", d = true, get = function() return C.AutoQuest end, set = function(v) C.AutoQuest = v end },
     { t = "toggle", n = "Авто-скиллы", d = true, get = function() return C.Skills end, set = function(v) C.Skills = v end },
@@ -2459,8 +3524,22 @@ local TABS = {
     { t = "slider", n = "Дистанция ближнего боя", r = { 3, 6 }, inc = 1, d = 4, sfx = " st", set = function(v) C.KeepDist = v end },
     { t = "slider", n = "Радиус Kill Aura", r = { 30, 300 }, inc = 10, d = 90, sfx = " st", set = function(v) C.AuraR = v end },
     { t = "slider", n = "Скорость кружения", r = { 0, 40 }, inc = 2, d = 12, sfx = "", set = function(v) C.Strafe = v end },
+    { t = "slider", n = "Радиус магнита", r = { 30, 300 }, inc = 10, d = 120, sfx = " st", set = function(v) C.MagnetR = v end },
+    { t = "slider", n = "Макс. мобов (магнит)", r = { 1, 12 }, inc = 1, d = 6, sfx = "", set = function(v) C.MagnetMax = v end },
+    { t = "slider", n = "Порог отхода (% HP)", r = { 20, 80 }, inc = 5, d = 55, sfx = "%", set = function(v) C.RetreatHP = v end },
     { t = "slider", n = "Радиус поиска", r = { 50, 900 }, inc = 10, d = 600, sfx = " st", set = function(v) C.Radius = v end },
     { t = "slider", n = "Стоп на уровне", r = { 0, 2800 }, inc = 50, d = 0, sfx = " lvl", set = function(v) C.StopLvl = v end }
+}},
+{ name = "PvP", icon = "crosshair", items = {
+    { t = "toggle", n = "Kill Aura по игрокам (PvP)", d = true, get = function() return C.PvP end, set = function(v) C.PvP = v end },
+    { t = "toggle", n = "Не бить друзей (Roblox)", d = true, get = function() return C.PvPSkipFriends end, set = function(v) C.PvPSkipFriends = v end },
+    { t = "toggle", n = "Не бить с Cup (перемирие)", d = true, get = function() return C.PvPSkipCup end, set = function(v) C.PvPSkipCup = v end },
+    { t = "toggle", n = "Не бить свою команду", d = false, get = function() return C.PvPSkipTeam end, set = function(v) C.PvPSkipTeam = v end },
+    { t = "input", n = "Игнор-лист игроков (ники через запятую)", d = "", set = function(v) C.PvPIgnore = v end },
+    { t = "toggle", n = "Удары через Net (RegisterAttack/Hit)", d = true, get = function() return C.NetHit end, set = function(v) C.NetHit = v end },
+    { t = "button", n = "Статус hitId (для Net-ударов)", f = function()
+        notify("PvP", GUARD.lastHitId and ("hitId: " .. tostring(GUARD.lastHitId)) or "hitId ещё не пойман — сделай 1 обычный удар (M1) по мобу", 6)
+    end }
 }},
 { name = "Море", icon = "waves", items = {
     { t = "button", n = "Auto (PlaceId)", f = function() C.Sea = "Auto" notify("Море", "авто") end },
@@ -2481,13 +3560,15 @@ local TABS = {
     { t = "toggle", n = "Auto Chest", d = false, get = function() return S.Chest end, set = function(v) S.Chest = v end },
     { t = "slider", n = "Дальность сундуков", r = { 300, 4000 }, inc = 100, d = 2200, sfx = " st", set = function(v) C.ChestR = v end },
     { t = "toggle", n = "Auto Berry", d = false, get = function() return S.Berry end, set = function(v) S.Berry = v end },
-    { t = "slider", n = "Радиус ягод", r = { 100, 1500 }, inc = 50, d = 400, sfx = " st", set = function(v) C.BerryR = v end },
+    { t = "slider", n = "Радиус ягод", r = { 100, 3000 }, inc = 50, d = 1200, sfx = " st", set = function(v) C.BerryR = v end },
     { t = "toggle", n = "Auto Store Fruit", d = false, get = function() return S.Store end, set = function(v) S.Store = v end },
-    { t = "toggle", n = "Auto Stat", d = false, get = function() return S.Stat end, set = function(v) S.Stat = v end }
+    { t = "toggle", n = "Auto Stat", d = false, get = function() return S.Stat end, set = function(v) S.Stat = v end },
+    { t = "dropdown", n = "Авто-стат: характеристика", opts = { "Auto", "Melee", "Defense", "Sword", "Gun", "Blox Fruit" }, get = function() return C.StatMode end, set = function(v) C.StatMode = v end },
+    { t = "slider", n = "Авто-стат: очков за раз", r = { 1, 20 }, inc = 1, d = 1, sfx = "", set = function(v) C.StatAmount = v end }
 }},
 { name = "Visual", icon = "eye", items = {
     { t = "slider", n = "Дальность ESP", r = { 500, 5000 }, inc = 100, d = 3000, sfx = " st", set = function(v) C.ESPD = v end },
-    { t = "slider", n = "Лимит объектов ESP", r = { 10, 150 }, inc = 5, d = 60, sfx = "", set = function(v) C.ESPItems = v end },
+    { t = "slider", n = "Лимит объектов ESP", r = { 10, 200 }, inc = 10, d = 100, sfx = "", set = function(v) C.ESPItems = v end },
     { t = "toggle", n = "ESP Мобы", d = false, get = function() return S.EM end, set = function(v) S.EM = v end },
     { t = "toggle", n = "ESP Боссы", d = false, get = function() return S.EBo end, set = function(v) S.EBo = v end },
     { t = "toggle", n = "ESP Игроки", d = false, get = function() return S.EP end, set = function(v) S.EP = v end },
@@ -2500,8 +3581,11 @@ local TABS = {
         local h = hrp()
         local hp = h and h.Position or Vector3.new()
         local fn, bn, cn, gn = #fruits(true), #berries(true), #chests(true), #gifts(true)
-        notify("Скан", string.format("Фрукты %d | Ягоды %d | Сундуки %d | Подарки %d", fn, bn, cn, gn), 5)
-        log(string.format("scan: fruit=%d berry=%d chest=%d gift=%d esp=%s", fn, bn, cn, gn, useDrawESP and "Drawing" or "Billboard"))
+        local sample = #berryDiag.rawSample > 0 and (" [" .. table.concat(berryDiag.rawSample, ", ") .. "]") or ""
+        notify("Скан", string.format("Фрукты %d | Ягоды %d (raw %d%s) | Сундуки %d | Подарки %d",
+            fn, bn, tonumber(berryDiag.raw) or 0, sample, cn, gn), 6)
+        log(string.format("scan: fruit=%d berry=%d raw=%d%s chest=%d gift=%d esp=%s",
+            fn, bn, tonumber(berryDiag.raw) or 0, sample, cn, gn, useDrawESP and "Drawing" or "Billboard"))
     end },
     { t = "button", n = "Выключить всё ESP", f = function()
         S.EM, S.EP, S.EF, S.EB, S.EC, S.EG, S.EBo = false, false, false, false, false, false, false
@@ -2571,8 +3655,8 @@ local rayOk = false
 if useRayfield and Rayfield then
     local okW, Window = pcall(function()
         return Rayfield:CreateWindow({
-            Name = "Gosha HUB v26", Icon = "home", Theme = "Green",
-            LoadingTitle = "Gosha v26", ToggleUIKeybind = "K", KeySystem = false,
+            Name = "Gosha HUB v27", Icon = "home", Theme = "Green",
+            LoadingTitle = "Gosha v27", ToggleUIKeybind = "K", KeySystem = false,
             ConfigurationSaving = { Enabled = true, FolderName = "GoshaHub", FileName = "Config" }
         })
     end)
@@ -2662,7 +3746,7 @@ if not rayOk then
         title.Size = UDim2.new(1, -90, 1, 0)
         title.Position = UDim2.new(0, 12, 0, 0)
         title.BackgroundTransparency = 1
-        title.Text = "Gosha v26  [K]"
+        title.Text = "Gosha v27  [K]"
         title.Font = Enum.Font.GothamBold
         title.TextSize = 14
         title.TextColor3 = Color3.fromRGB(90, 245, 150)
@@ -2716,9 +3800,11 @@ if not rayOk then
 
         local pages, tabButtons = {}, {}
         local activePage = nil
+        -- ширина кнопки таба подстраивается под количество вкладок (8 шт. → 64px)
+        local tabW = math.floor(546 / math.max(#TABS, 1)) - 4
         for idx, tabDef in ipairs(TABS) do
             local btn = Instance.new("TextButton")
-            btn.Size = UDim2.new(0, 74, 1, 0)
+            btn.Size = UDim2.new(0, tabW, 1, 0)
             btn.BackgroundColor3 = Color3.fromRGB(28, 32, 36)
             btn.Text = tabDef.name
             btn.TextSize = 12
@@ -2914,6 +4000,10 @@ getgenv().GOSHA_CLEANUP_FULL = function()
     giftBusy = false
     combatBusyUntil = 0
     combatFleeUntil = 0
+    retreating = false
+    magnetUntil = 0
+    lootUntil, lootOwner = 0, nil
+    pcall(tpRestore)
 
     for o in pairs(esp) do delESP(o) end
     for o, l in pairs(tracers) do
@@ -2943,6 +4033,6 @@ getgenv().GOSHA_CLEANUP_FULL = function()
     getgenv().GOSHA_HUB = nil
 end
 
-log("загружено v26, bypass=" .. tostring(Anti.hooked))
-pcall(notify, "Gosha v26", "Hit-reg v3: без фейк-магнита, синхронизация TP и удар в упор.", 6)
+log("загружено v27.1, bypass=" .. tostring(Anti.hooked))
+pcall(notify, "Gosha v27.1", "PvP Kill Aura (мобы+игроки) + Net-удары + магнит + анти-смерть + фикс ягод.", 6)
 
