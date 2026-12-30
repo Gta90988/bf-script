@@ -1,4 +1,4 @@
---[[ GOSHA HUB v27.1 - PvP Kill Aura (RegisterAttack/Hit) + farm/anticheat upgrade + berry fix | Xeno ]]
+--[[ GOSHA HUB v27.2 - Air Camp (полёт над целью) + Hitbox Reducer + увеличенный радиус атаки + PvP Kill Aura | Xeno ]]
 -- Перезапуск без утечек: чистим прошлую версию и выдаём новый run-id
 if getgenv().GOSHA_HUB then pcall(function() getgenv().GOSHA_HUB:Destroy() end) end
 if getgenv().GOSHA_CLEANUP_FULL then pcall(getgenv().GOSHA_CLEANUP_FULL) end
@@ -6,7 +6,7 @@ if getgenv().GOSHA_CLEANUP_FULL then pcall(getgenv().GOSHA_CLEANUP_FULL) end
 local RUN = {}
 getgenv().GOSHA_RUN_ID = RUN
 getgenv().GOSHA_RUNNING = true
-getgenv().GOSHA_VER = "27.1"
+getgenv().GOSHA_VER = "27.2"
 getgenv().GiftForce = false
 
 local function alive()
@@ -57,7 +57,7 @@ local C = {
     Delay = 0.05, Radius = 600, KeepDist = 4, AirH = 10,
     Bring = true, AuraR = 90,
     Magnet = true, MagnetR = 120, MagnetMax = 6,
-    Survive = true, RetreatHP = 55,
+    Survive = true, RetreatHP = 30,
     Combat = true, Dodge = true, Aim = true, Strafe = 12,
     AtkCd = 0.16, SyncDelay = 0.14,
     Skills = true, SkillCd = 0.6, AutoQuest = true, Target = "Auto", BL = "",
@@ -72,7 +72,10 @@ local C = {
     -- Удары через Modules.Net RE/RegisterAttack + RE/RegisterHit (hitId берётся из своего же M1)
     NetHit = true,
     -- Авто-стат
-    StatMode = "Auto", StatAmount = 1
+    StatMode = "Auto", StatAmount = 1,
+    -- Air Camp / уменьшение хитбокса / увеличенный радиус атаки (как в современных скриптах)
+    Hover = true, HoverH = 12, HitR = 50,
+    SmallHitbox = true, HitboxScale = 0.5
 }
 local S = {
     Farm = false, Air = false, Aura = false, Boss = false, Chest = false,
@@ -881,6 +884,10 @@ local function scanFruits()
 end
 local function fruits(force) return cached("fruits", 1.2, scanFruits, force) end
 
+-- Экспорт ягодных функций: секция обёрнута в do..end, чтобы не упереться
+-- в лимит Luau в 200 активных локальных переменных главного чанка.
+local berries, berryDiag, berryFlavor, berryContainerName, scanBerries
+do
 local BERRY_NAMES = {
     "Green Toad Berry","White Cloud Berry","Blue Icicle Berry","Purple Jelly Berry",
     "Pink Pig Berry","Orange Berry","Yellow Star Berry","Red Cherry Berry"
@@ -939,7 +946,7 @@ local function berrySpecific(name)
     return false
 end
 
-local function berryFlavor(name)
+function berryFlavor(name)
     local n = normName(name)
     if n == "" then return nil end
     if BERRY_NORM[n] then return n end
@@ -954,7 +961,7 @@ local function berryFlavor(name)
     return nil
 end
 
-local function berryContainerName(name)
+function berryContainerName(name)
     local n = normName(name)
     if n == "" or n == "berrybeard" then return false end
     if n == "berry" or n == "berries" then return true end
@@ -1060,9 +1067,9 @@ local function berryDisplayName(v)
     return "Berry"
 end
 
-local berryDiag = { raw = 0, rawSample = {}, accepted = 0 }
+berryDiag = { raw = 0, rawSample = {}, accepted = 0 }
 
-local function scanBerries()
+function scanBerries()
     -- 1) Собираем объекты и все ProximityPrompt, в тексте/родителях которых есть ягода.
     local objs, promptMap = {}, {}
     local raw, rawSample, rawSeen = 0, {}, {}
@@ -1189,7 +1196,8 @@ local function scanBerries()
     berryDiag.accepted = #o
     return o
 end
-local function berries(force) return cached("berries", 1.5, scanBerries, force) end
+function berries(force) return cached("berries", 1.5, scanBerries, force) end
+end
 
 local function isGiftName(n)
     local low = n:lower()
@@ -1479,7 +1487,7 @@ local PREF = {
 local UTILITY = {
     binoculars = true, guitar = true, lantern = true, flashlight = true, camera = true,
     spyglass = true, telescope = true, fishingrod = true, map = true, compass = true,
-    glider = true, balloon = true, horn = true, flute = true, drum = true
+    glider = true, balloon = true, horn = true, flute = true, drum = true, cup = true
 }
 
 -- Удочка перехватывает RegisterAttack (удар не проходит), а рейд-чип нельзя
@@ -1493,6 +1501,12 @@ end
 
 local function isRaidChip(t)
     return t ~= nil and tostring(t.Name):find("Microchip", 1, true) ~= nil
+end
+
+-- Предметы-утилиты (бинокль, Cup и т.п.) не оружие: в руках они мешают M1,
+-- поэтому перед ударом снимаются, как удочка/рейд-чип.
+local function isUtilityTool(t)
+    return t ~= nil and UTILITY[normName(t.Name)] == true
 end
 
 local function toolText(t)
@@ -1674,7 +1688,7 @@ local function attack(pos, waitFrame)
     local ch = p.Character
     if not ch then return false end
     local t = ch:FindFirstChildOfClass("Tool")
-    if t and (isFishingRod(t) or isRaidChip(t)) then
+    if t and (isFishingRod(t) or isRaidChip(t) or isUtilityTool(t)) then
         local hum = ch:FindFirstChildOfClass("Humanoid")
         if hum then pcall(function() hum:UnequipTools() end) end
         t = nil
@@ -1682,7 +1696,16 @@ local function attack(pos, waitFrame)
     if not t then
         ensureEquip(true)
         t = ch:FindFirstChildOfClass("Tool")
-        if not t or isFishingRod(t) or isRaidChip(t) then return false end
+    end
+    if not t or isFishingRod(t) or isRaidChip(t) or isUtilityTool(t) then
+        -- нет оружия/стиля в руках (например, базовый Combat без Tool) —
+        -- бьём обычным M1 (клик мышью), чтобы бой не останавливался
+        if pos then aimAt(pos) end
+        if waitFrame and pos then
+            pcall(function() RunService.RenderStepped:Wait() end)
+        end
+        clickAt(pos)
+        return true
     end
     if pos then aimAt(pos) end
     if waitFrame and pos then
@@ -1711,7 +1734,7 @@ local function netAttackMany(parts)
     if not (ra and rh) or not GUARD.lastHitId then return 0 end
     local ch = p.Character
     local eq = ch and ch:FindFirstChildOfClass("Tool")
-    if eq and (isFishingRod(eq) or isRaidChip(eq)) then return 0 end
+    if eq and (isFishingRod(eq) or isRaidChip(eq) or isUtilityTool(eq)) then return 0 end
     local hitId = GUARD.lastHitId
     netCombo = (netCombo % 4) + 1
     local ok, cnt = pcall(function()
@@ -1767,6 +1790,60 @@ local function guard(name, fn)
         end
     end)
 end
+
+-- ===== УМЕНЬШЕНИЕ СВОЕГО ХИТБОКСА (Hitbox Reducer) =====
+-- Сжимаем BasePart'ы персонажа (без аксессуаров): мобовые удары/касания по
+-- уменьшенной модели чаще проходят мимо. Оригинальные размеры запоминаем и
+-- возвращаем при выключении тоггла / респавне / выгрузке скрипта.
+local hitboxSaved = setmetatable({}, { __mode = "k" })
+local function hitboxScaleNow()
+    return math.clamp(tonumber(C.HitboxScale) or 0.5, 0.2, 1)
+end
+-- Только части тела персонажа: не трогаем надетый инструмент (Tool) и аксессуары,
+-- иначе уменьшался бы Handle оружия/рыбы и ломалась бы экипировка.
+local function hitboxBodyPart(v, ch)
+    local par = v.Parent
+    while par and par ~= ch do
+        if par:IsA("Accessory") or par:IsA("Tool") then return false end
+        par = par.Parent
+    end
+    return par == ch
+end
+local function updateHitbox(turnOff)
+    local ch = p.Character
+    if ch then
+        local f = hitboxScaleNow()
+        for _, v in ipairs(ch:GetDescendants()) do
+            if v:IsA("BasePart") and hitboxBodyPart(v, ch) then
+                local orig = hitboxSaved[v]
+                if orig or not turnOff then
+                    if not orig then
+                        orig = v.Size
+                        hitboxSaved[v] = orig
+                    end
+                    local want = orig
+                    if not turnOff then
+                        want = Vector3.new(orig.X * f, orig.Y * f, orig.Z * f)
+                    end
+                    if v.Size ~= want then pcall(function() v.Size = want end) end
+                end
+            end
+        end
+    end
+    if turnOff then table.clear(hitboxSaved) end
+end
+if C.SmallHitbox then pcall(updateHitbox, false) end
+guard("hitbox", function()
+    while alive() do
+        task.wait(0.35)
+        if not alive() then break end
+        if C.SmallHitbox then
+            pcall(updateHitbox, false)
+        elseif next(hitboxSaved) ~= nil then
+            pcall(updateHitbox, true)
+        end
+    end
+end)
 
 local function hasQuest(name, num)
     local f = questsFolder()
@@ -1837,6 +1914,10 @@ local giftBusy = false
 local retreating = false
 -- магнит держит мобов в куче: пока now < magnetUntil, бой не кружит вокруг цели
 local magnetUntil = 0
+-- Air Camp: бой сейчас реально висит над целью (для HUD/диагностики и удержания позиции)
+local hoverNow, hoverDest, hoverLook, hoverTick = false, nil, nil, 0
+-- высота «пола» под текущей целью: якорь для магнита, чтобы он не поднимал мобов к потолку
+local hoverBase, hoverBaseY = nil, nil
 -- приоритет сбора (сундуки/ягоды): бой и move-loop ждут, пока now < lootUntil
 local lootUntil, lootOwner = 0, nil
 local function lootBusy(owner, now)
@@ -1992,7 +2073,7 @@ local function collectBerry(b, h)
 end
 
 guard("combat", function()
-    local lastSkill, lastAtk, lastEngageTp = 0, 0, 0, 0
+    local lastSkill, lastAtk, lastEngageTp = 0, 0, 0
     local orbitDir, orbitFlipT = 1, 0
     local lastHp = nil
     local atkIdx = 0
@@ -2003,6 +2084,12 @@ guard("combat", function()
     local retreatCool = 0
     local lastKenCheck, lastBusoCheck, kenNext, busoNext = 0, 0, 0, 0
     local kenUnknownTried, busoUnknownTried = false, false
+    -- Контроль боя: если Air Camp/Net-удары не наносят урон, временно дерёмся в упор.
+    local prevHover = false
+    local hoverSince = 0
+    local netGroundUntil = 0
+    local hpRef, hpSeen, hpSeenT = nil, nil, 0
+    local wRef = nil
     while alive() do
         task.wait(C.Delay)
         local now = tick()
@@ -2011,8 +2098,14 @@ guard("combat", function()
         local human = ch and ch:FindFirstChildOfClass("Humanoid")
         if not h or not human or human.Health <= 0 then
             lastHp = nil
+            prevHover = false
+            hoverSince = 0
+            hoverNow, hoverDest, hoverLook, hoverBase, hoverBaseY = false, nil, nil, nil, nil
             continue
         end
+        prevHover = hoverNow
+        -- сбрасываем Air Camp на каждой итерации; ветка полёта над целью выставит заново
+        hoverNow, hoverDest, hoverLook, hoverBase, hoverBaseY = false, nil, nil, nil, nil
 
         -- Auto Haki: Ken/Buso не просто «включить один раз», а поддерживать включёнными.
         -- Если состояние известно и флаг false — включаем; если неизвестно — один раз
@@ -2075,10 +2168,10 @@ guard("combat", function()
             end
         end
 
-        -- ===== АНТИ-СМЕРТЬ =====
-        -- Работает всегда, даже если фарм/аура выключены. При HP <= порога или резком
-        -- крупном ударе мгновенно уходим высоко в сторону и висим там, пока здоровье
-        -- не восстановится (мобы/магнит/сбор в это время не работают).
+        -- ===== АНТИ-СМЕРТЬ В БОЮ =====
+        -- В активном бою (фарм/аура/босс) при HP <= порога или резком крупном ударе
+        -- уходим высоко в сторону и ждём лечения (мобы/магнит/сбор в это время не
+        -- работают). Если все боевые режимы выключены — отход отменяется.
         local maxHpNow = math.max(human.MaxHealth, 1)
         local hposNow = h.Position
         local hpFracNow = human.Health / maxHpNow
@@ -2086,22 +2179,39 @@ guard("combat", function()
         if lastHp and lastHp > human.Health then
             hpDropFrac = (lastHp - human.Health) / maxHpNow
         end
+        local farmWanted = (S.Farm or S.Air) and farmAllowed()
+        local active = farmWanted or S.Aura or S.Boss
+        if not active and retreating then
+            -- все боевые режимы выключены — отменяем отход и возвращаем персонажа на место
+            local backHome = retreatHome
+            retreating, retreatStart, retreatPos, retreatHome = false, 0, nil, nil
+            combatFleeUntil = 0
+            retreatCool = 0
+            lastHp = nil
+            if backHome then
+                pcall(function()
+                    h.AssemblyLinearVelocity = Vector3.zero
+                    h.CFrame = CFrame.new(backHome)
+                end)
+            end
+        end
         if not C.Survive and retreating then
             retreating, retreatStart, retreatPos, retreatHome = false, 0, nil, nil
             combatFleeUntil = 0
             retreatCool = 0
         end
         if C.Survive then
-            local healFrac = math.max(0.9, math.min(0.98, C.RetreatHP / 100 + 0.2))
+            -- лечимся до порога+25% (а не до 90%, иначе бой надолго встаёт), максимум 20с
+            local healFrac = math.clamp((tonumber(C.RetreatHP) or 30) / 100 + 0.25, 0.45, 0.85)
             if retreating then
-                if hpFracNow >= healFrac or now - retreatStart > 45 then
+                if hpFracNow >= healFrac or now - retreatStart > 20 then
                     local timedOut = hpFracNow < healFrac
                     local backHome = retreatHome
                     retreating, retreatStart, retreatPos, retreatHome = false, 0, nil, nil
                     combatFleeUntil = 0
                     lastHp = nil
                     evadeUntil = 0
-                    if timedOut then retreatCool = now + 4 end
+                    if timedOut then retreatCool = now + 6 end
                     if backHome then
                         pcall(function()
                             h.AssemblyLinearVelocity = Vector3.zero
@@ -2124,7 +2234,9 @@ guard("combat", function()
                     end)
                     continue
                 end
-            elseif (hpFracNow * 100 <= C.RetreatHP or hpDropFrac >= 0.24) and now >= retreatCool then
+            elseif active and now >= retreatCool
+                    and (hpFracNow * 100 <= (tonumber(C.RetreatHP) or 30)
+                        or (hpDropFrac >= 0.24 and hpFracNow <= 0.65)) then
                 retreating = true
                 retreatStart = now
                 retreatHome = Vector3.new(hposNow.X, hposNow.Y + 10, hposNow.Z)
@@ -2146,8 +2258,6 @@ guard("combat", function()
             end
         end
 
-        local farmWanted = (S.Farm or S.Air) and farmAllowed()
-        local active = farmWanted or S.Aura or S.Boss
         if not active then
             if walking then walking = false; stopWalk() end
             lastHp, combatFleeUntil, combatBusyUntil = nil, 0, 0
@@ -2168,6 +2278,13 @@ guard("combat", function()
 
         local flying = S.Fly
         ensureEquip()
+        -- при смене оружия старый hitId мог устареть: сбрасываем, чтобы следующий
+        -- обычный удар в упор заново поймал свежий hitId (хук перехватит RegisterHit)
+        local curTool = ch:FindFirstChildOfClass("Tool")
+        if curTool ~= wRef then
+            wRef = curTool
+            if curTool then GUARD.lastHitId = nil end
+        end
         local kind = equippedKind()
         local atkR = attackRange(kind)
         local orbitR = orbitDistance(kind)
@@ -2194,6 +2311,35 @@ guard("combat", function()
         combatBusyUntil = tick() + 0.5
 
         local target = usable[1]
+        -- ===== Контроль урона: Air Camp/Net-удары не должны «застрять» без урона =====
+        -- Если висим над целью дольше 1.6с, а её HP не падает — значит Net-удары
+        -- сервер не принимает: на 8с возвращаемся к обычным ударам в упор (Activate),
+        -- которые заодно обновят hitId. Потом снова пробуем Air Camp.
+        local thum = nil
+        if target.m then
+            thum = target.m:FindFirstChildOfClass("Humanoid")
+        elseif target.player and target.player.Character then
+            thum = target.player.Character:FindFirstChildOfClass("Humanoid")
+        end
+        if thum and thum.Health > 0 then
+            if hpRef ~= thum then
+                hpRef, hpSeen, hpSeenT = thum, thum.Health, now
+            elseif thum.Health < hpSeen - 0.05 then
+                hpSeen, hpSeenT = thum.Health, now
+            elseif thum.Health > hpSeen + 0.05 then
+                hpSeen = thum.Health
+            end
+        end
+        if prevHover then
+            if hoverSince == 0 then hoverSince = now end
+            if now - math.max(hoverSince, hpSeenT) > 1.6 then
+                netGroundUntil = now + 8
+                hoverSince = 0
+                log("Air Camp: нет урона — обычные удары в упор (8с)")
+            end
+        else
+            hoverSince = 0
+        end
         local tpos = target.r.Position
         local hpos = h.Position
         local dist = (tpos - hpos).Magnitude
@@ -2229,9 +2375,44 @@ guard("combat", function()
         local flatDist = math.sqrt(dx * dx + dz * dz)
         local approach = orbitR + 1.2
 
+        -- Air Camp: висеть над целью и бить её через увеличенный радиус (Net-удары).
+        -- Включаем только когда реально можем достать: (1) hitId уже пойман (netReady)
+        -- или оружие дальнобойное (Gun/Fruit), и (2) увеличенного радиуса хватает
+        -- дотянуться до цели с высоты полёта. Пока hitId не пойман — работаем как
+        -- обычно (подходим в упор и бьём Activate), чтобы клиент игры сам выдал RegisterHit.
+        local hovH = math.clamp(tonumber(C.HoverH) or 12, 3, 60)
+        local hoverReach = atkR
+        if C.NetHit then
+            hoverReach = math.max(hoverReach, tonumber(C.HitR) or 0)
+            if S.Aura then hoverReach = math.max(hoverReach, C.AuraR - 2) end
+        end
+        local canHover = (not flying) and (now >= evadeUntil) and (now >= stabilizeUntil) and C.Hover
+            and now >= netGroundUntil
+            and hoverReach >= hovH + 3
+            and flatDist <= math.max(approach + 1, 10)
+            and (netReady() or kind == "Gun" or kind == "Fruit")
+
         if flying or now < evadeUntil then
             if walking then walking = false; stopWalk() end
             aimAt(tpos)
+        elseif canHover then
+            if walking then walking = false; stopWalk() end
+            tpGoal = nil
+            -- Чуть в стороне по горизонтали, чтобы CFrame.lookAt не вырождался
+            -- (строго вертикальный взгляд вниз ломает ориентацию).
+            local off = Vector3.new(hpos.X - tpos.X, 0, hpos.Z - tpos.Z)
+            if off.Magnitude < 0.5 then off = Vector3.new(0, 0, 2.5) else off = off.Unit * 2.5 end
+            local destPos = Vector3.new(tpos.X + off.X, tpos.Y + hovH, tpos.Z + off.Z)
+            hoverNow, hoverDest, hoverLook, hoverTick = true, destPos, tpos, tick()
+            hoverBase, hoverBaseY = target.r, tpos.Y
+            pcall(function()
+                h.AssemblyLinearVelocity = Vector3.zero
+                h.CFrame = CFrame.new(destPos)
+            end)
+            aimAt(tpos)
+            hpos = h.Position
+            dist = (tpos - hpos).Magnitude
+            flatDist = 2.5
         else
             if flatDist > approach then
                 -- Подходим к НАСТОЯЩЕЙ позиции моба (серверной), а не двигаем моба.
@@ -2303,13 +2484,16 @@ guard("combat", function()
 
         -- Удар: ОДИН цикл за C.AtkCd. Сначала Activate по цели в реальной дальности
         -- оружия (заодно игра шлёт свой RegisterHit → перехват свежего hitId), затем,
-        -- если hitId уже пойман, добиваем ВСЕ цели в радиусе через
+        -- если hitId уже пойман, добиваем ВСЕ цели в увеличенном радиусе через
         -- RE/RegisterAttack + RE/RegisterHit (attackMany из референса): так Kill Aura
-        -- задевает сразу и мобов, и игроков, а не только одну цель.
+        -- задевает сразу и мобов, и игроков, а «увеличенный радиус атаки» (C.HitR)
+        -- позволяет доставать цели с высоты (Air Camp) и издалека.
         now = tick()
         if now >= stabilizeUntil and now - lastAtk >= C.AtkCd then
             local hitList, netList = {}, {}
             local hp = h.Position
+            local reach = math.max(atkR, tonumber(C.HitR) or atkR)
+            if S.Aura then reach = math.max(reach, C.AuraR - 2) end
             for _, t in ipairs(usable) do
                 if t.r and t.r.Parent and validTarget(t) then
                     local tp2 = t.r.Position
@@ -2319,25 +2503,29 @@ guard("combat", function()
                         ok2 = math.abs(tp2.Y - hp.Y) <= atkR - 1
                     end
                     if ok2 then hitList[#hitList + 1] = t end
-                    -- С включённой аурой Net-удары летят по всем целям (мобы+игроки)
-                    -- в радиусе AuraR-2; без ауры — только в реальной дальности оружия.
-                    local reach = S.Aura and math.max(atkR, C.AuraR - 2) or atkR
-                    if d3 <= reach then netList[#netList + 1] = t.r end
+                    -- увеличенный радиус (C.HitR) / аура; не больше 12 целей за цикл,
+                    -- чтобы не спамить RegisterHit в толпе
+                    if d3 <= reach and #netList < 12 then netList[#netList + 1] = t.r end
                 end
             end
+            local focus = nil
             if #hitList > 0 then
                 atkIdx = (atkIdx % #hitList) + 1
                 local t = hitList[atkIdx]
-                local apex = t.r.Position
+                focus = t.r.Position
                 lastAtk = now
-                attack(apex, true)
-                if C.Skills and now - lastSkill >= C.SkillCd then
-                    lastSkill = now
-                    task.spawn(function() pcall(useSkills, apex) end)
-                end
+                attack(focus, true)
             end
             if C.NetHit and #netList > 0 and netReady() then
-                if netAttackMany(netList) > 0 then lastAtk = now end
+                if netAttackMany(netList) > 0 then
+                    lastAtk = now
+                    focus = focus or netList[1].Position
+                end
+            end
+            if focus and C.Skills and now - lastSkill >= C.SkillCd then
+                lastSkill = now
+                local fp = focus
+                task.spawn(function() pcall(useSkills, fp) end)
             end
         end
     end
@@ -2401,9 +2589,12 @@ guard("magnet", function()
                         lat = ((slot % 2 == 1) and k or -k) * 1.7
                     end
                     local fwd = 3.2 + (slot % 2) * 0.5
+                    -- При Air Camp якорим мобов к высоте цели (hoverBaseY), а не к игроку:
+                    -- иначе магнит тянул бы мобов на высоту полёта и они «улетали» за игроком.
+                    local anchorY = (hoverNow and hoverBaseY) or hpos.Y
                     local dest = Vector3.new(
                         hpos.X + look.X * fwd + right.X * lat,
-                        hpos.Y,
+                        anchorY,
                         hpos.Z + look.Z * fwd + right.Z * lat
                     )
                     pcall(function()
@@ -2778,8 +2969,11 @@ guard("gift", function()
     end
 end)
 -- ===== ESP / ТРАССЕРЫ (v2: Drawing-боксы + подписи, без лимита Highlight) =====
-local esp = {}
-local tracers = {}
+-- Секция обёрнута в do..end (экспорт только нужных снаружи имён) ради лимита Luau 200 локалов.
+local esp, tracers, useDrawESP, delESP
+do
+esp = {}
+tracers = {}
 local Drawing = Drawing
 local drawBoxOk, drawTextOk = false, false
 if Drawing then
@@ -2788,10 +2982,10 @@ if Drawing then
     local ok2, tx = pcall(function() return Drawing.new("Text") end)
     if ok2 and tx then drawTextOk = true; pcall(function() tx:Remove() end) end
 end
-local useDrawESP = Drawing ~= nil and (drawBoxOk or drawTextOk)
+useDrawESP = Drawing ~= nil and (drawBoxOk or drawTextOk)
 local hlCount = 0
 
-local function delESP(o)
+function delESP(o)
     local e = esp[o]
     if e then
         pcall(function() if e.h then e.h:Destroy() end end)
@@ -3114,6 +3308,7 @@ conn(RunService.RenderStepped, function()
         end
     end
 end)
+end
 
 -- ===== HUD / FPS =====
 local hud, hlbl
@@ -3229,6 +3424,24 @@ conn(RunService.RenderStepped, function()
     fg.CFrame = cam.CFrame
 end)
 
+-- Air Camp: удерживаем позицию над целью каждый кадр, чтобы гравитация не «просаживала»
+-- персонажа между тиками боевого цикла (ориентация — лицом к цели по горизонтали).
+conn(RunService.RenderStepped, function()
+    if not hoverNow or not hoverDest or not hoverLook then return end
+    if tick() - hoverTick > 0.4 then return end
+    if not alive() or retreating or S.Fly then return end
+    local h = hrp()
+    if not h then return end
+    local hum = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then return end
+    local d = hoverDest
+    local l = hoverLook
+    pcall(function()
+        h.AssemblyLinearVelocity = Vector3.zero
+        h.CFrame = CFrame.lookAt(d, Vector3.new(l.X, d.Y, l.Z))
+    end)
+end)
+
 conn(RunService.Heartbeat, function()
     local h = hrp()
     if S.WW and h and h.Position.Y < 6 then
@@ -3312,6 +3525,9 @@ end)
 conn(p.CharacterAdded, function(ch)
     task.wait(2)
     if not alive() then return end
+    hoverNow, hoverDest, hoverLook, hoverTick = false, nil, nil, 0
+    hoverBase, hoverBaseY = nil, nil
+    GUARD.lastHitId = nil
     for o in pairs(esp) do delESP(o) end
     table.clear(ncSaved)
     hakiOn = false
@@ -3319,6 +3535,7 @@ conn(p.CharacterAdded, function(ch)
     if h then h.WalkSpeed = C.WalkSpeed end
     task.wait(0.6)
     ensureEquip(true)
+    if C.SmallHitbox then pcall(updateHitbox, false) end
     log("респавн")
 end)
 -- ===== ДИАГНОСТИКА =====
@@ -3396,6 +3613,13 @@ local function buildDiagnostics()
         .. " KeepDist=" .. tostring(C.KeepDist) .. " Strafe=" .. tostring(C.Strafe))
     add("stat", "Auto=" .. tostring(S.Stat) .. " mode=" .. tostring(C.StatMode)
         .. " amount=" .. tostring(C.StatAmount) .. " points=" .. tostring(statValue("Points")))
+    local hbN = 0
+    for _ in pairs(hitboxSaved) do hbN = hbN + 1 end
+    add("aircamp", "Hover=" .. tostring(C.Hover) .. " H=" .. tostring(C.HoverH)
+        .. " hoverNow=" .. tostring(hoverNow) .. " HitR=" .. tostring(C.HitR)
+        .. " netReady=" .. tostring(netReady()))
+    add("hitbox", "Small=" .. tostring(C.SmallHitbox) .. " scale=" .. tostring(hitboxScaleNow())
+        .. " parts=" .. tostring(hbN))
     add("scanFruits", #fruits(true))
     add("scanBerries", #berries(true) .. " | raw=" .. tostring(berryDiag.raw)
         .. " sample=[" .. table.concat(berryDiag.rawSample, ", ") .. "]")
@@ -3508,6 +3732,14 @@ local TABS = {
     { t = "toggle", n = "Авто-прицел камеры", d = true, get = function() return C.Aim end, set = function(v) C.Aim = v end },
     { t = "toggle", n = "Mob Magnet (сбор мобов в кучу)", d = true, get = function() return C.Magnet end, set = function(v) C.Magnet = v end },
     { t = "toggle", n = "Анти-смерть (отход + хил)", d = true, get = function() return C.Survive end, set = function(v) C.Survive = v end },
+    { t = "toggle", n = "Уменьшить свой хитбокс (Hitbox Reducer)", d = true, get = function() return C.SmallHitbox end, set = function(v)
+        C.SmallHitbox = v
+        pcall(updateHitbox, not v)
+    end },
+    { t = "slider", n = "Размер хитбокса", r = { 20, 100 }, inc = 5, d = 50, sfx = "%", set = function(v) C.HitboxScale = v / 100 end },
+    { t = "toggle", n = "Air Camp: полёт над целью (нужен NetHit)", d = true, get = function() return C.Hover end, set = function(v) C.Hover = v end },
+    { t = "slider", n = "Высота полёта над целью", r = { 5, 30 }, inc = 1, d = 12, sfx = " st", set = function(v) C.HoverH = v end },
+    { t = "slider", n = "Увеличенный радиус атаки (NetHit)", r = { 10, 150 }, inc = 5, d = 50, sfx = " st", set = function(v) C.HitR = v end },
     { t = "toggle", n = "TP-сближение к цели (выкл — пешком)", d = true, get = function() return C.Bring end, set = function(v) C.Bring = v end },
     { t = "toggle", n = "Авто-квест", d = true, get = function() return C.AutoQuest end, set = function(v) C.AutoQuest = v end },
     { t = "toggle", n = "Авто-скиллы", d = true, get = function() return C.Skills end, set = function(v) C.Skills = v end },
@@ -3526,7 +3758,7 @@ local TABS = {
     { t = "slider", n = "Скорость кружения", r = { 0, 40 }, inc = 2, d = 12, sfx = "", set = function(v) C.Strafe = v end },
     { t = "slider", n = "Радиус магнита", r = { 30, 300 }, inc = 10, d = 120, sfx = " st", set = function(v) C.MagnetR = v end },
     { t = "slider", n = "Макс. мобов (магнит)", r = { 1, 12 }, inc = 1, d = 6, sfx = "", set = function(v) C.MagnetMax = v end },
-    { t = "slider", n = "Порог отхода (% HP)", r = { 20, 80 }, inc = 5, d = 55, sfx = "%", set = function(v) C.RetreatHP = v end },
+    { t = "slider", n = "Порог отхода (% HP)", r = { 20, 80 }, inc = 5, d = 30, sfx = "%", set = function(v) C.RetreatHP = v end },
     { t = "slider", n = "Радиус поиска", r = { 50, 900 }, inc = 10, d = 600, sfx = " st", set = function(v) C.Radius = v end },
     { t = "slider", n = "Стоп на уровне", r = { 0, 2800 }, inc = 50, d = 0, sfx = " lvl", set = function(v) C.StopLvl = v end }
 }},
@@ -3655,8 +3887,8 @@ local rayOk = false
 if useRayfield and Rayfield then
     local okW, Window = pcall(function()
         return Rayfield:CreateWindow({
-            Name = "Gosha HUB v27", Icon = "home", Theme = "Green",
-            LoadingTitle = "Gosha v27", ToggleUIKeybind = "K", KeySystem = false,
+            Name = "Gosha HUB v27.2", Icon = "home", Theme = "Green",
+            LoadingTitle = "Gosha v27.2", ToggleUIKeybind = "K", KeySystem = false,
             ConfigurationSaving = { Enabled = true, FolderName = "GoshaHub", FileName = "Config" }
         })
     end)
@@ -3746,7 +3978,7 @@ if not rayOk then
         title.Size = UDim2.new(1, -90, 1, 0)
         title.Position = UDim2.new(0, 12, 0, 0)
         title.BackgroundTransparency = 1
-        title.Text = "Gosha v27  [K]"
+        title.Text = "Gosha v27.2  [K]"
         title.Font = Enum.Font.GothamBold
         title.TextSize = 14
         title.TextColor3 = Color3.fromRGB(90, 245, 150)
@@ -4002,7 +4234,10 @@ getgenv().GOSHA_CLEANUP_FULL = function()
     combatFleeUntil = 0
     retreating = false
     magnetUntil = 0
+    hoverNow, hoverDest, hoverLook, hoverTick = false, nil, nil, 0
+    hoverBase, hoverBaseY = nil, nil
     lootUntil, lootOwner = 0, nil
+    pcall(updateHitbox, true)
     pcall(tpRestore)
 
     for o in pairs(esp) do delESP(o) end
@@ -4033,6 +4268,5 @@ getgenv().GOSHA_CLEANUP_FULL = function()
     getgenv().GOSHA_HUB = nil
 end
 
-log("загружено v27.1, bypass=" .. tostring(Anti.hooked))
-pcall(notify, "Gosha v27.1", "PvP Kill Aura (мобы+игроки) + Net-удары + магнит + анти-смерть + фикс ягод.", 6)
-
+log("загружено v27.2, bypass=" .. tostring(Anti.hooked))
+pcall(notify, "Gosha v27.2", "Готово. Включи «Kill Aura» или «Auto Farm Level» во вкладке Фарм — бой пойдёт автоматически (Air Camp + уменьшенный хитбокс + увеличенный радиус).", 8)
